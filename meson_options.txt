@@ -1,0 +1,4 @@
+option('ui', type: 'combo', choices: ['gtk', 'qt'], value: 'gtk',
+  description: 'The interface of the program: GTK 4 with libadwaita, or Qt 6 Quick')
+option('core', type: 'string', value: '',
+  description: 'The folder with librustdesk.so, made by backend/build.sh')

@@ -1,0 +1,11 @@
+[package]
+name = "flutter_rust_bridge"
+version = "1.80.1"
+edition = "2021"
+publish = false
+description = "The part of flutter_rust_bridge that RustDesk's interface layer uses, without Dart"
+license = "AGPL-3.0"
+
+[features]
+default = []
+uuid = []

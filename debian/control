@@ -1,0 +1,105 @@
+Source: rustdesk-mobile
+Section: net
+Priority: optional
+Maintainer: the-cave-dweller <the-cave-dweller@users.noreply.github.com>
+Build-Depends: debhelper-compat (= 13),
+               meson (>= 1.0),
+               ninja-build,
+               pkgconf,
+               g++,
+               python3:any,
+               libglib2.0-dev (>= 2.70),
+               libgtk-4-dev (>= 4.14),
+               libadwaita-1-dev (>= 1.5),
+               nlohmann-json3-dev (>= 3.10),
+               libvterm-dev,
+               libqrencode-dev,
+               libzbar-dev,
+               qt6-base-dev (>= 6.4),
+               qt6-base-dev-tools (>= 6.4),
+               qt6-declarative-dev (>= 6.4),
+               qt6-svg-dev (>= 6.4) | libqt6svg6-dev,
+               libasound2-dev,
+               libgstreamer1.0-dev (>= 1.20),
+               libgstreamer-plugins-base1.0-dev,
+               libpulse-dev,
+               libopus-dev,
+               libvpx-dev,
+               libaom-dev,
+               libyuv-dev,
+               libxcb-randr0-dev,
+               libxcb-shape0-dev,
+               libxcb-shm0-dev,
+               libxcb-xfixes0-dev,
+               libxfixes-dev,
+               libxi-dev,
+               libxtst-dev,
+               libxkbcommon-dev,
+               libpam0g-dev,
+               libssl-dev,
+               libdbus-1-dev
+Standards-Version: 4.7.0
+Rules-Requires-Root: no
+
+Package: rustdesk-mobile-gtk
+Architecture: any
+Depends: ${shlibs:Depends},
+         ${misc:Depends},
+         librsvg2-common,
+         gstreamer1.0-pipewire,
+         gstreamer1.0-plugins-base,
+         pkexec | policykit-1,
+         procps
+Recommends: gstreamer1.0-plugins-good,
+            gstreamer1.0-plugins-bad,
+            xdg-desktop-portal,
+            libxdo3 | libxdo4
+Provides: rustdesk
+Conflicts: rustdesk
+Replaces: rustdesk
+Description: Remote desktop for Linux phones, on the core of RustDesk (libadwaita)
+ Controls other devices from the phone, sends and receives files, opens
+ terminals, and lets others see and control the screen of the phone.
+ .
+ It has the screens of the Android app of RustDesk, over the official core
+ of its Linux version. It is not an official program of RustDesk.
+ .
+ This package has the interface made with GTK 4 and libadwaita, for Phosh
+ and GNOME. Install rustdesk-mobile-qt instead on Plasma Mobile and other
+ Qt desktops. It takes the place of the desktop program of RustDesk.
+
+Package: rustdesk-mobile-qt
+Architecture: any
+Depends: ${shlibs:Depends},
+         ${misc:Depends},
+         qml6-module-qtqml,
+         qml6-module-qtqml-workerscript,
+         qml6-module-qtquick,
+         qml6-module-qtquick-controls,
+         qml6-module-qtquick-dialogs,
+         qml6-module-qtquick-layouts,
+         qml6-module-qtquick-templates,
+         qml6-module-qtquick-window,
+         qt6-qpa-plugins,
+         qt6-wayland,
+         gstreamer1.0-pipewire,
+         gstreamer1.0-plugins-base,
+         pkexec | policykit-1,
+         procps
+Recommends: gstreamer1.0-plugins-good,
+            gstreamer1.0-plugins-bad,
+            xdg-desktop-portal,
+            libxdo3 | libxdo4
+Provides: rustdesk
+Conflicts: rustdesk
+Replaces: rustdesk
+Description: Remote desktop for Linux phones, on the core of RustDesk (Qt)
+ Controls other devices from the phone, sends and receives files, opens
+ terminals, and lets others see and control the screen of the phone.
+ .
+ It has the screens of the Android app of RustDesk, over the official core
+ of its Linux version. It is not an official program of RustDesk.
+ .
+ This package has the interface made with Qt 6 Quick, for Plasma Mobile and
+ other Qt desktops. Install rustdesk-mobile-gtk instead on Phosh and GNOME.
+ It takes the place of the desktop program of RustDesk.

@@ -1,0 +1,43 @@
+#!/usr/bin/make -f
+export DEB_BUILD_MAINT_OPTIONS = hardening=+all
+# The core is made before, by backend/build.sh, as its build downloads the
+# libraries of Rust.
+CORE = $(CURDIR)/build-core
+
+%:
+	dh $@ --buildsystem=meson
+
+override_dh_auto_configure:
+	@test -f $(CORE)/librustdesk.so || { echo "First: backend/build.sh"; exit 1; }
+	dh_auto_configure --builddirectory=build-deb-gtk -- -Dui=gtk -Dcore=$(CORE)
+	dh_auto_configure --builddirectory=build-deb-qt -- -Dui=qt -Dcore=$(CORE)
+
+override_dh_auto_build:
+	dh_auto_build --builddirectory=build-deb-gtk
+	dh_auto_build --builddirectory=build-deb-qt
+
+# The same in both.
+override_dh_auto_test:
+	dh_auto_test --builddirectory=build-deb-gtk
+
+override_dh_auto_install:
+	dh_auto_install --builddirectory=build-deb-gtk --destdir=debian/rustdesk-mobile-gtk
+	dh_auto_install --builddirectory=build-deb-qt --destdir=debian/rustdesk-mobile-qt
+	for ui in gtk qt; do \
+		install -Dm644 /usr/share/doc/libvpx-dev/copyright \
+		    debian/rustdesk-mobile-$$ui/usr/share/doc/rustdesk-mobile-$$ui/copyright.libvpx; \
+	done
+
+override_dh_auto_clean:
+	rm -rf build-deb-gtk build-deb-qt
+
+# Of the program itself; it is also in the search path of its executable.
+override_dh_shlibdeps:
+	dh_shlibdeps -l$(CORE)
+
+override_dh_makeshlibs:
+
+# The service lets others reach the phone with the program closed. That is for
+# the person to turn on, in "Share screen".
+override_dh_installsystemd:
+	dh_installsystemd --no-enable --no-start --name=rustdesk

@@ -1,0 +1,26 @@
+Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
+Upstream-Name: rustdesk-mobile
+Comment: The core (librustdesk.so) is the one of RustDesk, https://github.com/rustdesk/rustdesk,
+ built with the patches in backend/patches.
+
+Files: *
+Copyright: Purslane Ltd and the contributors of RustDesk
+ 2026 the-cave-dweller
+License: AGPL-3.0-only
+
+Files: data/icons/rd-*
+Copyright: Google LLC (Material Design Icons)
+License: Apache-2.0
+
+License: AGPL-3.0-only
+ This program is free software: you can redistribute it and/or modify it
+ under the terms of the GNU Affero General Public License, version 3, as
+ published by the Free Software Foundation.
+ .
+ This program is distributed in the hope that it will be useful, but
+ WITHOUT ANY WARRANTY; without even the implied warranty of
+ MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU Affero
+ General Public License for more details: https://www.gnu.org/licenses/agpl-3.0.html
+
+License: Apache-2.0
+ On Debian systems the full text is in /usr/share/common-licenses/Apache-2.0.

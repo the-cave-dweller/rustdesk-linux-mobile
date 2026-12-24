@@ -1,0 +1,105 @@
+/* The blue of RustDesk. */
+@define-color accent_bg_color #0071FF;
+@define-color accent_fg_color #ffffff;
+@define-color rd_online #32bea6;
+@define-color rd_offline #9a9996;
+
+.rd-page { padding: 12px 12px 16px 12px; }
+.rd-icon { min-width: 40px; min-height: 40px; padding: 0; border-radius: 20px; }
+headerbar .rd-icon { min-width: 36px; min-height: 36px; }
+.rd-destructive { color: @error_color; }
+
+/* Connection */
+.rd-id { padding: 10px 8px 10px 16px; border-radius: 13px; }
+.rd-id-label { font-size: 0.9em; opacity: 0.6; }
+.rd-id-text { font-size: 1.7em; font-weight: 500; min-height: 36px; background: none; }
+.rd-go { min-width: 52px; min-height: 52px; border-radius: 26px; }
+.rd-tabs { margin-top: 4px; }
+.rd-tabs button.toggle:checked { color: @accent_color; background: alpha(@accent_bg_color, 0.12); }
+.rd-section { font-weight: bold; opacity: 0.6; margin: 0 4px; }
+.rd-empty { padding: 24px; opacity: 0.75; }
+.rd-device { border-radius: 13px; padding-right: 4px; }
+.rd-device-open { padding: 9px; font-weight: normal; border-radius: 13px; }
+.rd-platform { color: white; border-radius: 9px; }
+.rd-detail { font-size: 0.88em; opacity: 0.6; }
+.rd-dot { min-width: 9px; min-height: 9px; border-radius: 5px; background: @rd_offline; }
+.rd-dot.on { background: @rd_online; }
+
+.rd-book { padding: 4px 6px 8px 6px; border-radius: 13px; }
+.rd-few > scrollbar slider { min-height: 14px; margin: 0; }
+.rd-few > scrollbar { padding: 0; }
+.rd-chip { font-weight: normal; font-size: 0.92em; min-height: 28px; padding: 1px 11px; border-radius: 15px; background-image: none; }
+.rd-chip:checked { color: white; }
+.rd-chip-dot { min-width: 9px; min-height: 9px; border-radius: 5px; }
+.rd-chip-dot.on { background-color: white; }
+.rd-provider { background: white; border-radius: 6px; padding: 3px; }
+.rd-colour { min-width: 38px; min-height: 38px; padding: 0; border-radius: 19px; color: transparent; background-image: none; }
+.rd-colour:checked { color: white; box-shadow: 0 0 0 3px @window_bg_color, 0 0 0 5px @accent_bg_color; }
+.rd-colours { padding: 6px; }
+.rd-combination { padding: 18px 12px; border-radius: 13px; font-size: 1.15em; font-weight: bold; }
+.rd-combination.empty { font-weight: normal; opacity: 0.7; }
+
+.rd-menu contents { padding: 6px; }
+.rd-menu button { font-weight: normal; min-height: 34px; padding: 5px 10px; border-radius: 8px; }
+.rd-menu separator { margin: 6px 4px; }
+
+/* Share screen */
+.rd-card { padding: 16px; border-radius: 13px; }
+.rd-field { opacity: 0.7; font-size: 1.05em; }
+.rd-value { margin-left: 38px; min-height: 40px; }
+.rd-big { font-size: 1.45em; font-weight: bold; }
+.rd-permission { min-height: 46px; }
+
+/* Chat */
+.rd-chat { padding: 12px; }
+.rd-chat-bar { padding: 8px 8px 8px 12px; }
+.rd-chat-head { padding: 8px 12px; border-radius: 0; }
+.rd-bubble { padding: 7px 12px; border-radius: 14px 14px 14px 4px; background: alpha(currentColor, 0.09); }
+.rd-bubble.mine { border-radius: 14px 14px 4px 14px; background: @accent_bg_color; color: white; }
+.rd-time { font-size: 0.75em; opacity: 0.65; }
+
+/* Dialogs */
+.rd-dialog { padding: 20px; }
+.rd-mode { padding: 5px 14px; font-weight: normal; }
+.rd-mode:checked { background: @accent_bg_color; color: white; }
+
+/* The remote screen */
+.rd-remote { background: black; }
+.rd-toolbar { background: @accent_bg_color; color: white; padding: 4px 6px; }
+.rd-toolbar .rd-icon { min-width: 46px; min-height: 46px; border-radius: 23px; }
+.rd-toolbar .rd-icon.rd-unread { background: alpha(white, 0.28); }
+.rd-toolbar popover { color: @popover_fg_color; }
+.rd-fab { min-width: 48px; min-height: 48px; border-radius: 24px; margin: 14px; background: @accent_bg_color; color: white; box-shadow: 0 2px 6px alpha(black, 0.4); }
+.rd-keys { background: alpha(black, 0.67); padding: 5px 5px 7px 5px; }
+.rd-keys.solid { background: #101010; }
+.rd-keys.solid .rd-key { padding: 0 8px; min-width: 18px; }
+.rd-key { color: white; font-size: 0.82em; font-weight: normal; min-width: 20px; min-height: 32px; padding: 0 9px; border-radius: 6px; }
+.rd-key:hover { background: alpha(white, 0.12); }
+.rd-key.on { background: @accent_bg_color; }
+.rd-quality { background: alpha(black, 0.6); color: white; font-size: 0.8em; border-radius: 8px; padding: 7px 10px; margin: 10px; }
+.rd-help { background: @window_bg_color; color: @window_fg_color; }
+.rd-help-inside { padding: 16px 12px 20px 12px; }
+.rd-gesture { font-size: 0.85em; opacity: 0.7; }
+.rd-meaning { font-size: 0.9em; font-weight: bold; }
+
+/* The camera that looks for a code */
+.rd-scan { background: black; color: white; }
+.rd-scan-frame { border: 4px solid white; border-radius: 20px; box-shadow: 0 0 0 2000px alpha(black, 0.45); }
+
+/* Files */
+.rd-path { padding: 0 4px; border-bottom: 1px solid alpha(currentColor, 0.12); }
+.rd-crumb { padding: 4px 6px; font-weight: normal; min-width: 0; }
+.rd-file { padding: 5px 4px 5px 10px; min-height: 48px; }
+.rd-files { background: none; }
+.rd-files > row { padding: 0; }
+.rd-sheet { padding: 10px 14px; background: @card_bg_color; border-top: 1px solid alpha(currentColor, 0.15); }
+.rd-sheet progressbar { margin-top: 8px; }
+
+/* Terminal */
+.rd-shells { padding: 0 6px 4px 6px; }
+.rd-shell { font-weight: normal; padding: 2px 12px; }
+.rd-shell.on { color: @accent_color; background: alpha(@accent_bg_color, 0.12); }
+
+/* Four tabs with long names have to fit in 360 pixels. */
+viewswitcherbar viewswitcher button.toggle { padding: 0 2px; }
+viewswitcherbar viewswitcher.narrow button.toggle > stack > box > label { font-size: 0.72em; }

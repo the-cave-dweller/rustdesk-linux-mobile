@@ -1,0 +1,15 @@
+[Desktop Entry]
+Type=Application
+Name=RustDesk Mobile
+GenericName=Remote Desktop
+GenericName[es]=Escritorio remoto
+Comment=Control other devices from the phone, and share its screen
+Comment[es]=Controla otros equipos desde el teléfono y comparte su pantalla
+Exec=@BINARY@ %u
+Icon=@APP_ID@
+Terminal=false
+Categories=Network;RemoteAccess;@TOOLKIT@;
+Keywords=remote;control;desktop;p2p;rustdesk;remoto;escritorio;
+MimeType=x-scheme-handler/rustdesk;
+StartupNotify=true
+X-Purism-FormFactor=Workstation;Mobile;

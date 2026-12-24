@@ -1,0 +1,62 @@
+# Maintainer: RustDesk Mobile contributors
+pkgbase=rustdesk-mobile
+pkgname=(rustdesk-mobile-gtk rustdesk-mobile-qt)
+# Run makepkg in packaging/arch. Save the source root before makepkg changes directory.
+_root=${PWD%/packaging/arch}
+pkgver=$(<"$_root/VERSION")
+pkgrel=1
+arch=(x86_64)
+url='https://github.com/the-cave-dweller/rustdesk-linux-mobile'
+license=(AGPL-3.0-only Apache-2.0)
+
+# Both packages install /usr/bin/rustdesk, its private core and the same unit.
+provides=(rustdesk "rustdesk-mobile=$pkgver")
+conflicts=(rustdesk rustdesk-bin rustdesk-git rustdesk-mobile)
+depends=(glibc libgcc libstdc++ glib2 libvterm qrencode zbar
+         gstreamer gst-plugins-base-libs gst-plugins-base gst-plugin-pipewire
+         libvpx aom libyuv opus libpulse openssl dbus libx11 libxcb libxfixes
+         libxkbcommon libxtst ca-certificates hicolor-icon-theme polkit procps-ng)
+optdepends=('xdg-desktop-portal: screen capture and file dialogs'
+            'xdotool: keyboard and mouse control on X11'
+            'gst-plugins-good: camera capture with V4L2'
+            'gst-plugins-bad: H.264 and H.265 video parsers')
+makedepends=(meson ninja pkgconf nlohmann-json libxml2
+             gtk4 libadwaita qt6-base qt6-declarative qt6-svg qt6-wayland)
+options=('!lto' '!debug')
+
+# Build from this checkout or an unpacked source release. The Rust core is
+# compiled once by backend/build.sh before starting makepkg.
+build() {
+  local core="$_root/build-core" ui
+  if [[ ! -s $core/librustdesk.so ]]; then
+    printf 'Build the Rust core first with backend/build.sh\n' >&2
+    return 1
+  fi
+  for ui in gtk qt; do
+    meson setup "$srcdir/build-$ui" "$_root" --prefix=/usr --libdir=lib \
+      --buildtype=plain --wrap-mode=nodownload -Dui="$ui" -Dcore="$core"
+    ninja -C "$srcdir/build-$ui" ${NINJAFLAGS:-}
+  done
+}
+
+check() {
+  meson test -C "$srcdir/build-gtk" --print-errorlogs
+}
+
+_package() {
+  meson install -C "$srcdir/build-$1" --destdir "$pkgdir" --no-rebuild
+  install -Dm644 "$_root/debian/copyright" \
+    "$pkgdir/usr/share/licenses/$pkgname/copyright"
+}
+
+package_rustdesk-mobile-gtk() {
+  pkgdesc='Remote desktop for Linux phones using the RustDesk core and GTK 4'
+  depends+=(gtk4 libadwaita pango librsvg)
+  _package gtk
+}
+
+package_rustdesk-mobile-qt() {
+  pkgdesc='Remote desktop for Linux phones using the RustDesk core and Qt Quick'
+  depends+=(qt6-base qt6-declarative qt6-svg qt6-wayland)
+  _package qt
+}

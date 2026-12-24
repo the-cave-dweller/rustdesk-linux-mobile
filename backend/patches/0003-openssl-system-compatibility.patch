@@ -1,0 +1,77 @@
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -5586,28 +5586,27 @@
+ 
+ [[package]]
+ name = "openssl"
+-version = "0.10.68"
++version = "0.10.83"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "6174bc48f102d208783c2c84bf931bb75927a617866870de8a4ea85597f871f5"
++checksum = "5afbb421262f92493420c49d81f59a59357241666f42859ed77403785685df51"
+ dependencies = [
+  "bitflags 2.9.1",
+  "cfg-if 1.0.0",
+  "foreign-types 0.3.2",
+  "libc",
+- "once_cell",
+  "openssl-macros",
+  "openssl-sys",
+ ]
+ 
+ [[package]]
+ name = "openssl-macros"
+-version = "0.1.1"
++version = "0.1.2"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "a948666b637a0f465e8564c73e89d4dde00d72d4d473cc972f390fc3dcee7d9c"
++checksum = "69b95b14a57dba1226deefbd9a1199f14bd1e8fbe47f87166ce2af627c8f7842"
+ dependencies = [
+  "proc-macro2 1.0.93",
+  "quote 1.0.36",
+- "syn 2.0.98",
++ "syn 3.0.10",
+ ]
+ 
+ [[package]]
+@@ -5618,18 +5617,18 @@
+ 
+ [[package]]
+ name = "openssl-src"
+-version = "300.5.3+3.5.4"
++version = "400.1.0+4.1.0"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "dc6bad8cd0233b63971e232cc9c5e83039375b8586d2312f31fda85db8f888c2"
++checksum = "beb32669a3bd9a4c093f25e7a91a39e6ccc8cf66f60e5acc3c6e1dbd5140ee0e"
+ dependencies = [
+  "cc",
+ ]
+ 
+ [[package]]
+ name = "openssl-sys"
+-version = "0.9.104"
++version = "0.9.119"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "45abf306cbf99debc8195b66b7346498d7b10c210de50418b5ccd7ceba08c741"
++checksum = "22848cd05d6e4ca75458b03a9723dfec6c9d8827032e53a0d1dc32f2a6e06608"
+ dependencies = [
+  "cc",
+  "libc",
+@@ -8031,6 +8030,17 @@
+ dependencies = [
+  "proc-macro2 1.0.93",
+  "quote 1.0.36",
++ "unicode-ident",
++]
++
++[[package]]
++name = "syn"
++version = "3.0.10"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "4ae9ccbea3a7b0b09443036490c8f34a8b1b760fd345e5c0dae0aac718faea79"
++dependencies = [
++ "proc-macro2 1.0.93",
++ "quote 1.0.36",
+  "unicode-ident",
+ ]
+ 

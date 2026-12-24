@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>@APP_ID@</id>
+  <name>RustDesk Mobile</name>
+  <summary>Remote desktop for Linux phones, on the core of RustDesk</summary>
+  <summary xml:lang="es">Escritorio remoto para teléfonos con Linux, sobre el núcleo de RustDesk</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>AGPL-3.0-only</project_license>
+  <description>
+    <p>Controls other devices from a phone, sends and receives files, opens terminals, and lets others
+      see and control the screen of the phone. It has the screens of the Android app of RustDesk over the
+      official core of its Linux version.</p>
+    <p>This is not an official program of RustDesk.</p>
+  </description>
+  <launchable type="desktop-id">@APP_ID@.desktop</launchable>
+  <content_rating type="oars-1.1">
+    <content_attribute id="social-chat">intense</content_attribute>
+  </content_rating>
+  <requires>
+    <display_length compare="ge">320</display_length>
+  </requires>
+  <supports>
+    <control>touch</control>
+    <control>pointing</control>
+    <control>keyboard</control>
+  </supports>
+  <releases>
+    <release version="@VERSION@"/>
+  </releases>
+</component>

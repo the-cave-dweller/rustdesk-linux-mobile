@@ -1,0 +1,139 @@
+diff --git a/src/lib.rs b/src/lib.rs
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -1,3 +1,8 @@
++#[cfg(all(target_os = "linux", target_env = "musl"))]
++mod process_args;
++#[cfg(not(all(target_os = "linux", target_env = "musl")))]
++use std::env as process_args;
++
+ #[cfg(any(test, not(target_os = "linux")))]
+ mod audio_resampler;
+ mod keyboard;
+diff --git a/src/process_args.rs b/src/process_args.rs
+new file mode 100644
+--- /dev/null
++++ b/src/process_args.rs
+@@ -0,0 +1,26 @@
++//! Native launchers load the core as a shared library. On musl the Rust
++//! runtime then has no argv, even for commands like --version and --server.
++use std::{ffi::OsString, os::unix::ffi::OsStringExt};
++
++pub(crate) fn args_os() -> impl Iterator<Item = OsString> {
++    let native = std::env::args_os();
++    if native.len() != 0 {
++        return native.collect::<Vec<_>>().into_iter();
++    }
++    // Drop only the trailing separator. Empty and non-UTF-8 arguments are valid.
++    let mut raw = std::fs::read("/proc/self/cmdline").unwrap_or_else(|err| {
++        eprintln!("Cannot read RustDesk arguments from /proc/self/cmdline: {err}");
++        std::process::exit(1);
++    });
++    if raw.last() == Some(&0) {
++        raw.pop();
++    }
++    raw.split(|&byte| byte == 0)
++        .map(|bytes| OsString::from_vec(bytes.to_vec()))
++        .collect::<Vec<_>>()
++        .into_iter()
++}
++
++pub(crate) fn args() -> impl Iterator<Item = String> {
++    args_os().map(|arg| arg.to_string_lossy().into_owned())
++}
+diff --git a/src/common.rs b/src/common.rs
+--- a/src/common.rs
++++ b/src/common.rs
+@@ -100,11 +100,11 @@
+ 
+ lazy_static::lazy_static! {
+     // Is server process, with "--server" args
+-    static ref IS_SERVER: bool = std::env::args().nth(1) == Some("--server".to_owned());
++    static ref IS_SERVER: bool = crate::process_args::args().nth(1) == Some("--server".to_owned());
+     // Is server logic running. The server code can invoked to run by the main process if --server is not running.
+     static ref SERVER_RUNNING: Arc<RwLock<bool>> = Default::default();
+-    static ref IS_MAIN: bool = std::env::args().nth(1).map_or(true, |arg| !arg.starts_with("--"));
+-    static ref IS_CM: bool = std::env::args().nth(1) == Some("--cm".to_owned());
++    static ref IS_MAIN: bool = crate::process_args::args().nth(1).map_or(true, |arg| !arg.starts_with("--"));
++    static ref IS_CM: bool = crate::process_args::args().nth(1) == Some("--cm".to_owned());
+ }
+ 
+ pub struct SimpleCallOnReturn {
+diff --git a/src/core_main.rs b/src/core_main.rs
+--- a/src/core_main.rs
++++ b/src/core_main.rs
+@@ -72,7 +72,7 @@
+     let mut _is_flutter_invoke_new_connection = false;
+     let mut no_server = false;
+     let mut arg_exe = Default::default();
+-    for arg in std::env::args() {
++    for arg in crate::process_args::args() {
+         if i == 0 {
+             arg_exe = arg;
+         } else if i > 0 {
+@@ -139,7 +139,7 @@
+     }
+     #[cfg(feature = "flutter")]
+     if _is_flutter_invoke_new_connection {
+-        return core_main_invoke_new_connection(std::env::args()).map(CoreMainAction::StartUi);
++        return core_main_invoke_new_connection(crate::process_args::args()).map(CoreMainAction::StartUi);
+     }
+     let click_setup = cfg!(windows) && args.is_empty() && crate::common::is_setup(&arg_exe);
+     if click_setup && !config::is_disable_installation() {
+@@ -763,7 +763,7 @@
+ /// If it returns [`None`], then the process will terminate, and flutter gui will not be started.
+ /// If it returns [`Some`], then the process will continue, and flutter gui will be started.
+ #[cfg(feature = "flutter")]
+-fn core_main_invoke_new_connection(mut args: std::env::Args) -> Option<Vec<String>> {
++fn core_main_invoke_new_connection(mut args: impl Iterator<Item = String>) -> Option<Vec<String>> {
+     let mut authority = None;
+     let mut id = None;
+     let mut param_array = vec![];
+diff --git a/src/platform/gtk_sudo.rs b/src/platform/gtk_sudo.rs
+--- a/src/platform/gtk_sudo.rs
++++ b/src/platform/gtk_sudo.rs
+@@ -24,7 +24,7 @@
+ 
+ /// The `-gtk-sudo` command line of upstream, kept for its callers.
+ pub fn exec() {
+-    let args: Vec<String> = std::env::args().skip(3).collect();
++    let args: Vec<String> = crate::process_args::args().skip(3).collect();
+     let code = i32::from(run(args.iter().map(String::as_str).collect()).is_err());
+     std::process::exit(code);
+ }
+diff --git a/src/platform/linux.rs b/src/platform/linux.rs
+--- a/src/platform/linux.rs
++++ b/src/platform/linux.rs
+@@ -9,7 +9,7 @@
+ pub fn dispatch_wayland_display_probe() {
+     use std::ffi::OsStr;
+ 
+-    if std::env::args_os().nth(1).as_deref() == Some(OsStr::new(WAYLAND_DISPLAY_PROBE_ARG)) {
++    if crate::process_args::args_os().nth(1).as_deref() == Some(OsStr::new(WAYLAND_DISPLAY_PROBE_ARG)) {
+         wayland_display_probe_child_main();
+     }
+ }
+diff --git a/src/platform/linux/terminal.rs b/src/platform/linux/terminal.rs
+--- a/src/platform/linux/terminal.rs
++++ b/src/platform/linux/terminal.rs
+@@ -15,7 +15,7 @@
+ const LOGIN1_PATH: &str = "/org/freedesktop/login1";
+ 
+ pub(crate) async fn is_allowed() -> ResultType<bool> {
+-    let arg = std::env::args_os().nth(2).unwrap_or_default();
++    let arg = crate::process_args::args_os().nth(2).unwrap_or_default();
+     let selector = logind_selector(arg.to_str().filter(|_| crate::is_server()));
+     session_allows_terminal(users::get_effective_uid(), selector).await
+ }
+diff --git a/src/ui_interface.rs b/src/ui_interface.rs
+--- a/src/ui_interface.rs
++++ b/src/ui_interface.rs
+@@ -136,7 +136,7 @@
+ 
+ #[inline]
+ pub fn show_run_without_install() -> bool {
+-    let mut it = std::env::args();
++    let mut it = crate::process_args::args();
+     if let Some(tmp) = it.next() {
+         if crate::is_setup(&tmp) {
+             return it.next() == None;

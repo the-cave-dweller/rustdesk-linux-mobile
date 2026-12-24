@@ -1,0 +1,117 @@
+pkgname=rustdesk-mobile-gtk
+pkgver=$(cat "${startdir:-$PWD}/../../VERSION")
+pkgrel=0
+pkgdesc="Remote desktop for Linux phones with GTK 4 and libadwaita"
+url="https://github.com/the-cave-dweller/rustdesk-linux-mobile"
+arch="aarch64 x86_64"
+license="AGPL-3.0-only AND Apache-2.0"
+# abuild discovers the linked libraries. These are programs and plugins loaded
+# on demand. Both frontends install /usr/bin/rustdesk and the same private core.
+_runtime="ca-certificates gst-plugin-pipewire gst-plugins-base hicolor-icon-theme
+	polkit procps-ng !rustdesk"
+depends="$_runtime glycin-svg !rustdesk-mobile-qt"
+makedepends="
+	alsa-lib-dev
+	aom-dev
+	bash
+	binutils
+	cargo
+	clang23
+	clang23-libclang
+	cmake
+	dbus-dev
+	git
+	glib-dev
+	gst-plugins-base-dev
+	gstreamer-dev
+	gtk4.0-dev
+	libadwaita-dev
+	libqrencode-dev
+	libvpx-dev
+	libvterm-dev
+	libx11-dev
+	libxcb-dev
+	libxfixes-dev
+	libxi-dev
+	libxkbcommon-dev
+	libxtst-dev
+	libyuv
+	libyuv-dev
+	linux-headers
+	linux-pam-dev
+	meson
+	nasm
+	nlohmann-json
+	openssl-dev
+	opus-dev
+	patchelf
+	pkgconf
+	pulseaudio-dev
+	python3
+	qt6-qtbase-dev
+	qt6-qtdeclarative-dev
+	qt6-qtsvg-dev
+	rust
+	samurai
+	zbar-dev
+	"
+provides="rustdesk-mobile=$pkgver-r$pkgrel"
+replaces="rustdesk-mobile-qt"
+subpackages="rustdesk-mobile-qt:_qt"
+# Never expose the core as a system-wide shared library.
+somask="librustdesk.so"
+source=""
+builddir="$startdir/../.."
+
+# musl's default thread stack is small for the native codec and GUI threads.
+export LDFLAGS="${LDFLAGS:-} -Wl,-z,stack-size=0x200000"
+
+_build_ui() {
+	local ui="$1"
+	meson setup "$srcdir/build-$ui" "$builddir" \
+		--prefix=/usr --libdir=lib --buildtype=plain --wrap-mode=nodownload \
+		-Db_lto=false -Dui="$ui" -Dcore="$builddir/build-core"
+	meson compile -C "$srcdir/build-$ui" ${JOBS:+-j "$JOBS"}
+}
+
+build() {
+	local core="$builddir/build-core/librustdesk.so"
+	if [ ! -s "$core" ]; then
+		bash "$builddir/backend/build.sh"
+		patchelf --remove-rpath "$core"
+	fi
+	# A Debian or Arch build left in the checkout is not a musl build.
+	readelf -d "$core" | grep -Fq "libc.musl-$CARCH.so.1" || die "Expected a native musl core for $CARCH"
+	_build_ui gtk
+	_build_ui qt
+}
+
+check() {
+	for ui in gtk qt; do
+		meson test -C "$srcdir/build-$ui" --no-rebuild --print-errorlogs --timeout-multiplier 4
+	done
+}
+
+_install_ui() {
+	local ui="$1" dest="$2"
+	meson install -C "$srcdir/build-$ui" --destdir "$dest" --no-rebuild
+	install -Dm644 "$builddir/debian/copyright" \
+		"$dest/usr/share/licenses/rustdesk-mobile-$ui/copyright"
+	install -Dm644 "$builddir/LICENSE" \
+		"$dest/usr/share/licenses/rustdesk-mobile-$ui/LICENSE"
+	# The shipped unit uses systemctl. Alpine's default init is OpenRC.
+	rm -f "$dest/usr/lib/systemd/system/rustdesk.service"
+	rmdir "$dest/usr/lib/systemd/system" "$dest/usr/lib/systemd"
+}
+
+package() {
+	_install_ui gtk "$pkgdir"
+}
+
+_qt() {
+	pkgdesc="Remote desktop for Linux phones with Qt 6 Quick"
+	depends="$_runtime qt6-qtbase-wayland qt6-qtbase-x11 qt6-qtdeclarative qt6-qtsvg !rustdesk-mobile-gtk"
+	provides="rustdesk-mobile=$pkgver-r$pkgrel"
+	replaces="rustdesk-mobile-gtk"
+	_install_ui qt "$subpkgdir"
+}

@@ -1,0 +1,87 @@
+name: Linux mobile packages
+
+on:
+  push:
+    branches: [main]
+    tags: ['mobile-v*']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mobile-packages-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  package:
+    name: ${{ matrix.distro }} / ${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { distro: debian, arch: arm64,   runner: ubuntu-24.04-arm, image: 'debian:trixie' }
+          - { distro: debian, arch: amd64,   runner: ubuntu-24.04,     image: 'debian:trixie' }
+          - { distro: alpine, arch: aarch64, runner: ubuntu-24.04-arm, image: 'alpine:3.25' }
+          - { distro: alpine, arch: x86_64,  runner: ubuntu-24.04,     image: 'alpine:3.25' }
+          - { distro: fedora, arch: aarch64, runner: ubuntu-24.04-arm, image: 'fedora:45' }
+          - { distro: fedora, arch: x86_64,  runner: ubuntu-24.04,     image: 'fedora:45' }
+          - { distro: arch,   arch: x86_64,  runner: ubuntu-24.04,     image: 'archlinux:base-devel' }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Compile the core and both clients, run tests and check installation
+        env:
+          DISTRO: ${{ matrix.distro }}
+          IMAGE: ${{ matrix.image }}
+        run: |
+          mkdir -p "out/$DISTRO"
+          docker run --rm --mount "type=bind,src=$PWD,dst=/src,readonly" \
+            --mount "type=bind,src=$PWD/out/$DISTRO,dst=/src/out/$DISTRO" \
+            --workdir /src "$IMAGE" sh "packaging/$DISTRO/ci.sh"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rustdesk-mobile-${{ matrix.distro }}-${{ matrix.arch }}
+          path: out/${{ matrix.distro }}/*
+          if-no-files-found: error
+          compression-level: 0
+
+  release:
+    name: Publish tagged packages
+    if: startsWith(github.ref, 'refs/tags/mobile-v') && github.event_name == 'push'
+    needs: package
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: in
+      - name: Collect the packages and checksum each file
+        run: |
+          mkdir release
+          for dir in in/rustdesk-mobile-*; do
+            for file in "$dir"/*; do
+              name=${file##*/}
+              case $name in *.apk) name=${name%.apk}-${dir##*-}.apk ;; esac
+              if test -e "release/$name"; then
+                cmp "$file" "release/$name"
+              else
+                cp "$file" "release/$name"
+              fi
+            done
+          done
+          cd release
+          test "$(find . -type f \( -name '*.deb' -o -name '*.rpm' -o -name '*.apk' -o -name '*.pkg.tar.zst' \) | wc -l)" -eq 14
+          sha256sum ./* > SHA256SUMS
+      - name: Create GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" --verify-tag --repo "$GITHUB_REPOSITORY" \
+            --title "RustDesk Mobile ${GITHUB_REF_NAME#mobile-v}" --notes "GTK and Qt packages for Linux phones." release/*

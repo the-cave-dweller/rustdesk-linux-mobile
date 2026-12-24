@@ -1,0 +1,29 @@
+rustdesk-mobile (0.2.1) unstable; urgency=medium
+
+  * Offer an explicit relay-first retry when the connection to the ID
+    server cannot be reopened during a direct connection fallback.
+  * Keep the existing RustDesk 1.5.5 core and authentication flow.
+
+ -- the-cave-dweller <the-cave-dweller@users.noreply.github.com>  Thu, 24 Dec 2026 16:00:00 +0000
+
+rustdesk-mobile (0.2.0) unstable; urgency=medium
+
+  * Address books can be edited: devices, tags with colors, notes and shared
+    books, with their passwords.
+  * Signing in with Google, GitHub and the other providers of a server.
+  * The server settings are read from a QR code, with the camera or from a
+    picture.
+  * The virtual mouse and the virtual joystick, with the relative mode.
+  * Keyboard shortcuts for a session, and the page to change them.
+  * H264 and H265 are decoded by the hardware, through GStreamer, where it
+    can.
+  * "Deploy", for servers that only take the devices that they know.
+  * A device of an address book is connected with its saved password.
+
+ -- the-cave-dweller <the-cave-dweller@users.noreply.github.com>  Thu, 24 Dec 2026 09:00:00 +0000
+
+rustdesk-mobile (0.1.0) unstable; urgency=medium
+
+  * First version, on the core of RustDesk 1.5.5.
+
+ -- the-cave-dweller <the-cave-dweller@users.noreply.github.com>  Thu, 24 Dec 2026 05:00:00 +0000

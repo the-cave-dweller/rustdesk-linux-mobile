@@ -1,0 +1,648 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index b517ee8..c6acb36 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -30,6 +30,7 @@ default = ["use_dasp"]
+ hwcodec = ["scrap/hwcodec"]
+ vram = ["scrap/vram"]
+ mediacodec = ["scrap/mediacodec"]
++gstcodec = ["scrap/gstcodec"]
+ drm = ["scrap/drm"]
+ # The display wake, as its OWN compile gate on top of `drm`. Everything else in the drm backend
+ # READS (it captures a scanout); the wake WRITES, injecting one synthetic pointer event from the
+diff --git a/libs/scrap/Cargo.toml b/libs/scrap/Cargo.toml
+index bfb0929..0c89fc7 100644
+--- a/libs/scrap/Cargo.toml
++++ b/libs/scrap/Cargo.toml
+@@ -22,6 +22,8 @@ wayland = ["gstreamer", "gstreamer-app", "gstreamer-video", "dbus", "tracing", "
+ # enable `scrap/wayland`, which is what hid this.
+ drm = ["wayland", "base/wayland_probe"]
+ mediacodec = ["ndk"]
++# The decoders of the hardware through GStreamer, on Linux.
++gstcodec = ["wayland"]
+ linux-pkg-config = ["dep:pkg-config"]
+ hwcodec = ["dep:hwcodec"]
+ vram = ["hwcodec/vram"]
+diff --git a/libs/scrap/src/common/codec.rs b/libs/scrap/src/common/codec.rs
+index 606a4be..c843f85 100644
+--- a/libs/scrap/src/common/codec.rs
++++ b/libs/scrap/src/common/codec.rs
+@@ -5,6 +5,8 @@ use std::{
+     time::Instant,
+ };
+ 
++#[cfg(feature = "gstcodec")]
++use crate::gstcodec::{self, GstDecoder};
+ #[cfg(feature = "hwcodec")]
+ use crate::hwcodec::*;
+ #[cfg(feature = "mediacodec")]
+@@ -25,6 +27,7 @@ use base::message_proto::{
+ #[cfg(any(
+     feature = "hwcodec",
+     feature = "mediacodec",
++    feature = "gstcodec",
+     feature = "vram",
+     target_os = "windows"
+ ))]
+@@ -116,6 +119,8 @@ pub struct Decoder {
+     h264_media_codec: MediaCodecDecoder,
+     #[cfg(feature = "mediacodec")]
+     h265_media_codec: MediaCodecDecoder,
++    #[cfg(feature = "gstcodec")]
++    gst: Option<GstDecoder>,
+     format: CodecFormat,
+     valid: bool,
+     #[cfg(feature = "hwcodec")]
+@@ -485,6 +490,12 @@ impl Decoder {
+                     0
+                 };
+         }
++        #[cfg(feature = "gstcodec")]
++        if enable_hwcodec_option() {
++            use std::sync::atomic::Ordering::SeqCst;
++            decoding.ability_h264 |= gstcodec::H264_DECODER_SUPPORT.load(SeqCst) as i32;
++            decoding.ability_h265 |= gstcodec::H265_DECODER_SUPPORT.load(SeqCst) as i32;
++        }
+         for unsupported in mark_unsupported {
+             match unsupported {
+                 CodecFormat::VP8 => decoding.ability_vp8 = 0,
+@@ -507,6 +518,8 @@ impl Decoder {
+         let (mut h264_vram, mut h265_vram) = (None, None);
+         #[cfg(feature = "mediacodec")]
+         let (mut h264_media_codec, mut h265_media_codec) = (None, None);
++        #[cfg(feature = "gstcodec")]
++        let mut gst = None;
+         let mut valid = false;
+ 
+         match format {
+@@ -591,6 +604,14 @@ impl Decoder {
+                 log::error!("unknown codec format, cannot create decoder");
+             }
+         }
++        #[cfg(feature = "gstcodec")]
++        if !valid
++            && matches!(format, CodecFormat::H264 | CodecFormat::H265)
++            && enable_hwcodec_option()
++        {
++            gst = GstDecoder::new(format);
++            valid = gst.is_some();
++        }
+         if !valid {
+             log::error!("failed to create {format:?} decoder");
+         } else {
+@@ -612,6 +633,8 @@ impl Decoder {
+             h264_media_codec,
+             #[cfg(feature = "mediacodec")]
+             h265_media_codec,
++            #[cfg(feature = "gstcodec")]
++            gst,
+             format,
+             valid,
+             #[cfg(feature = "hwcodec")]
+@@ -636,6 +659,19 @@ impl Decoder {
+         _pixelbuffer: &mut bool,
+         chroma: &mut Option<Chroma>,
+     ) -> ResultType<bool> {
++        #[cfg(feature = "gstcodec")]
++        if let (
++            Some(decoder),
++            video_frame::Union::H264s(frames) | video_frame::Union::H265s(frames),
++        ) = (&mut self.gst, frame)
++        {
++            *chroma = Some(Chroma::I420);
++            let mut ret = false;
++            for frame in frames.frames.iter() {
++                ret |= decoder.decode(&frame.data, rgb)?;
++            }
++            return Ok(ret);
++        }
+         match frame {
+             video_frame::Union::Vp8s(vp8s) => {
+                 if let Some(vp8) = &mut self.vp8 {
+@@ -847,7 +883,7 @@ impl Decoder {
+     }
+ }
+ 
+-#[cfg(any(feature = "hwcodec", feature = "mediacodec"))]
++#[cfg(any(feature = "hwcodec", feature = "mediacodec", feature = "gstcodec"))]
+ pub fn enable_hwcodec_option() -> bool {
+     use base::config::keys::OPTION_ENABLE_HWCODEC;
+ 
+diff --git a/libs/scrap/src/common/gstcodec.rs b/libs/scrap/src/common/gstcodec.rs
+new file mode 100644
+index 0000000..5bbcaba
+--- /dev/null
++++ b/libs/scrap/src/common/gstcodec.rs
+@@ -0,0 +1,475 @@
++//! H.264 and H.265 decoded by the hardware through GStreamer, for the systems
++//! where that is the way to it: phones that run on the drivers of Android
++//! (`droidvdec`, over MediaCodec) and the ones with a V4L2 or VA-API decoder.
++//! It takes the place that `mediacodec` has on Android.
++
++use crate::{CodecFormat, ImageFormat, ImageRgb, I420ToABGR, I420ToARGB, NV12ToABGR, NV12ToARGB};
++use gstreamer as gst;
++use gstreamer::{glib::translate::ToGlib, prelude::*};
++use gstreamer_app as gst_app;
++use gstreamer_video as gst_video;
++use hbb_common::{anyhow::anyhow, bail, log, ResultType};
++use std::{
++    sync::{
++        atomic::{AtomicBool, Ordering},
++        Once,
++    },
++    time::{Duration, Instant},
++};
++
++pub static H264_DECODER_SUPPORT: AtomicBool = AtomicBool::new(false);
++pub static H265_DECODER_SUPPORT: AtomicBool = AtomicBool::new(false);
++
++/// Names a decoder of GStreamer to use, of the hardware or not: for tests.
++const DECODER_VARIABLE: &str = "RUSTDESK_GST_DECODER";
++/// How long a picture is waited for. The decoder may keep some before it gives
++/// the first one; after a few late ones, only what is ready is taken.
++const WAIT: Duration = Duration::from_millis(100);
++const SHORT_WAIT: Duration = Duration::from_millis(5);
++const PATIENCE: u32 = 5;
++/// GST_ELEMENT_FACTORY_TYPE_DECODER, which the bindings leave out.
++const FACTORY_TYPE_DECODER: u64 = 1;
++
++fn media_type(format: CodecFormat) -> Option<(&'static str, &'static str)> {
++    match format {
++        CodecFormat::H264 => Some(("video/x-h264", "h264parse")),
++        CodecFormat::H265 => Some(("video/x-h265", "h265parse")),
++        _ => None,
++    }
++}
++
++/// The decoders of the hardware that take a format, the best first.
++fn decoders(media: &str) -> Vec<String> {
++    if let Ok(name) = std::env::var(DECODER_VARIABLE) {
++        return match gst::ElementFactory::find(&name) {
++            Some(factory) if takes(&factory, media) => vec![name],
++            _ => vec![],
++        };
++    }
++    let mut found: Vec<(bool, u32, String)> = gst::ElementFactory::list_get_elements(
++        FACTORY_TYPE_DECODER,
++        gst::Rank::None,
++    )
++        .into_iter()
++        .filter_map(|factory| {
++            let name = factory.get_name().to_string();
++            let klass = factory
++                .get_metadata(&gst::ELEMENT_METADATA_KLASS)
++                .map(|klass| klass.to_string())
++                .unwrap_or_default();
++            let droid = name == "droidvdec";
++            let hardware = droid
++                || (klass.contains("Decoder")
++                    && klass.contains("Video")
++                    && klass.contains("Hardware"));
++            if !hardware || !takes(&factory, media) {
++                return None;
++            }
++            let rank = factory.get_rank().to_glib() as u32;
++            Some((droid, rank, name))
++        })
++        .collect();
++    found.sort_by(|a, b| (b.0, b.1).cmp(&(a.0, a.1)));
++    found.into_iter().map(|(_, _, name)| name).collect()
++}
++
++fn takes(factory: &gst::ElementFactory, media: &str) -> bool {
++    factory
++        .get_static_pad_templates()
++        .into_iter()
++        .filter(|template| template.direction() == gst::PadDirection::Sink)
++        .any(|template| {
++            template
++                .get_caps()
++                .iter()
++                .any(|structure| structure.get_name() == media)
++        })
++}
++
++pub struct GstDecoder {
++    pipeline: gst::Pipeline,
++    input: gst_app::AppSrc,
++    output: gst_app::AppSink,
++    bus: gst::Bus,
++    started: Instant,
++    frames: u64,
++    late: u32,
++}
++
++impl GstDecoder {
++    pub fn new(format: CodecFormat) -> Option<GstDecoder> {
++        let (media, _) = media_type(format)?;
++        if let Err(e) = gst::init() {
++            log::error!("GStreamer is not available: {}", e);
++            return None;
++        }
++        for name in decoders(media) {
++            match Self::open(format, &name) {
++                Ok(decoder) => {
++                    log::info!("{:?} is decoded by {}", format, name);
++                    return Some(decoder);
++                }
++                Err(e) => log::warn!("{} cannot decode {:?}: {}", name, format, e),
++            }
++        }
++        None
++    }
++
++    fn open(format: CodecFormat, decoder: &str) -> ResultType<GstDecoder> {
++        let (media, parser) = media_type(format).ok_or(anyhow!("unsupported format"))?;
++        let element = gst::parse_launch(&format!(
++            "appsrc name=in is-live=true do-timestamp=false format=time \
++               caps={media},stream-format=byte-stream,alignment=au \
++             ! {parser} ! {decoder} ! video/x-raw,format=(string){{I420,NV12}} \
++             ! appsink name=out sync=false max-buffers=4 drop=true"
++        ))?;
++        let pipeline = element
++            .downcast::<gst::Pipeline>()
++            .map_err(|_| anyhow!("not a pipeline"))?;
++        let find = |name: &str| {
++            pipeline
++                .get_by_name(name)
++                .ok_or(anyhow!("{} is missing", name))
++        };
++        let input = find("in")?
++            .downcast::<gst_app::AppSrc>()
++            .map_err(|_| anyhow!("not an appsrc"))?;
++        let output = find("out")?
++            .downcast::<gst_app::AppSink>()
++            .map_err(|_| anyhow!("not an appsink"))?;
++        let bus = pipeline.get_bus().ok_or(anyhow!("there is no bus"))?;
++        let decoder = GstDecoder {
++            pipeline,
++            input,
++            output,
++            bus,
++            started: Instant::now(),
++            frames: 0,
++            late: 0,
++        };
++        decoder.pipeline.set_state(gst::State::Playing)?;
++        Ok(decoder)
++    }
++
++    fn check_bus(&self) -> ResultType<()> {
++        while let Some(message) = self.bus.pop() {
++            if let gst::MessageView::Error(e) = message.view() {
++                bail!("{} ({:?})", e.get_error(), e.get_debug());
++            }
++        }
++        Ok(())
++    }
++
++    fn push(&mut self, data: &[u8]) -> ResultType<()> {
++        let mut buffer = gst::Buffer::from_slice(data.to_vec());
++        if let Some(buffer) = buffer.get_mut() {
++            // Always growing, as decoders tell the pictures apart by it.
++            let time = (self.started.elapsed().as_micros() as u64).max(self.frames + 1);
++            buffer.set_pts(gst::ClockTime::from_useconds(time));
++            buffer.set_dts(gst::ClockTime::from_useconds(time));
++        }
++        self.frames += 1;
++        self.input.push_buffer(buffer)?;
++        Ok(())
++    }
++
++    fn pull(&self, wait: Duration) -> Option<gst::Sample> {
++        self.output
++            .try_pull_sample(gst::ClockTime::from_useconds(wait.as_micros() as u64))
++    }
++
++    // rgb [in/out] fmt and stride must be set in ImageRgb
++    pub fn decode(&mut self, data: &[u8], rgb: &mut ImageRgb) -> ResultType<bool> {
++        self.check_bus()?;
++        // What came after the last call is older than what this one gives.
++        let mut last = None;
++        while let Some(sample) = self.pull(Duration::ZERO) {
++            last = Some(sample);
++        }
++        self.push(data)?;
++        let wait = if self.late < PATIENCE { WAIT } else { SHORT_WAIT };
++        match self.pull(wait) {
++            Some(sample) => {
++                self.late = 0;
++                last = Some(sample);
++                while let Some(sample) = self.pull(Duration::ZERO) {
++                    last = Some(sample);
++                }
++            }
++            None => {
++                self.late = self.late.saturating_add(1);
++                self.check_bus()?;
++            }
++        }
++        match last {
++            Some(sample) => {
++                convert(&sample, rgb)?;
++                Ok(true)
++            }
++            None => Ok(false),
++        }
++    }
++}
++
++impl Drop for GstDecoder {
++    fn drop(&mut self) {
++        self.pipeline.set_state(gst::State::Null).ok();
++    }
++}
++
++fn convert(sample: &gst::Sample, rgb: &mut ImageRgb) -> ResultType<()> {
++    let caps = sample.get_caps().ok_or(anyhow!("a picture without format"))?;
++    let info = gst_video::VideoInfo::from_caps(caps)?;
++    let buffer = sample
++        .get_buffer_owned()
++        .ok_or(anyhow!("a picture without contents"))?;
++    let frame = gst_video::VideoFrame::from_buffer_readable(buffer, &info)
++        .map_err(|_| anyhow!("the picture cannot be read"))?;
++    let (width, height) = (info.width() as usize, info.height() as usize);
++    let strides = frame.plane_stride().to_vec();
++    rgb.w = width;
++    rgb.h = height;
++    let align = rgb.align();
++    let bytes_per_row = (width * 4 + align - 1) & !(align - 1);
++    rgb.raw.resize(height * bytes_per_row, 0);
++    let plane = |i: u32| -> ResultType<*const u8> {
++        Ok(frame.plane_data(i).map_err(|_| anyhow!("a plane is missing"))?.as_ptr())
++    };
++    let out = rgb.raw.as_mut_ptr();
++    let (w, h, stride) = (width as i32, height as i32, bytes_per_row as i32);
++    let result = match info.format() {
++        gst_video::VideoFormat::I420 => {
++            let f = match rgb.fmt() {
++                ImageFormat::ARGB => I420ToARGB,
++                ImageFormat::ABGR => I420ToABGR,
++                _ => bail!("unsupported image format"),
++            };
++            let (y, u, v) = (plane(0)?, plane(1)?, plane(2)?);
++            unsafe { f(y, strides[0], u, strides[1], v, strides[2], out, stride, w, h) }
++        }
++        gst_video::VideoFormat::Nv12 => {
++            let f = match rgb.fmt() {
++                ImageFormat::ARGB => NV12ToARGB,
++                ImageFormat::ABGR => NV12ToABGR,
++                _ => bail!("unsupported image format"),
++            };
++            let (y, uv) = (plane(0)?, plane(1)?);
++            unsafe { f(y, strides[0], uv, strides[1], out, stride, w, h) }
++        }
++        other => bail!("unexpected format of the picture: {:?}", other),
++    };
++    if result != 0 {
++        bail!("the picture could not be converted: {}", result);
++    }
++    Ok(())
++}
++
++/// Decodes a picture that is known, as having the plugin does not mean that the
++/// hardware is there.
++fn works(format: CodecFormat, sample: &[u8]) -> bool {
++    let Some(mut decoder) = GstDecoder::new(format) else {
++        return false;
++    };
++    let mut rgb = ImageRgb::new(ImageFormat::ABGR, 1);
++    let begin = Instant::now();
++    while begin.elapsed() < Duration::from_secs(3) {
++        match decoder.decode(sample, &mut rgb) {
++            Ok(true) => {
++                // It is all grey.
++                let middle = rgb.raw.get(rgb.raw.len() / 2).copied().unwrap_or_default();
++                let good = rgb.w == SAMPLE_WIDTH && (100..156).contains(&middle);
++                log::info!("{:?} by hardware: {}", format, if good { "yes" } else { "wrong picture" });
++                return good;
++            }
++            Ok(false) => {}
++            Err(e) => {
++                log::warn!("{:?} by hardware: {}", format, e);
++                return false;
++            }
++        }
++    }
++    log::warn!("{:?} by hardware: nothing came out", format);
++    false
++}
++
++/// Finds out, once and on a thread of its own, what the hardware decodes.
++pub fn check() {
++    static ONCE: Once = Once::new();
++    ONCE.call_once(|| {
++        std::thread::spawn(|| {
++            H264_DECODER_SUPPORT.store(works(CodecFormat::H264, H264_SAMPLE), Ordering::SeqCst);
++            H265_DECODER_SUPPORT.store(works(CodecFormat::H265, H265_SAMPLE), Ordering::SeqCst);
++        });
++    });
++}
++
++pub fn available() -> bool {
++    H264_DECODER_SUPPORT.load(Ordering::SeqCst) || H265_DECODER_SUPPORT.load(Ordering::SeqCst)
++}
++
++const SAMPLE_WIDTH: usize = 640;
++/// A grey picture of 640x360 in each format.
++#[rustfmt::skip]
++const H264_SAMPLE: &[u8] = &[
++    0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0xc0, 0x1e, 0xdc, 0x0a, 0x02, 0xff, 0x97, 0x01, 0x6a, 0x0c,
++    0x0c, 0x0d, 0x4a, 0x00, 0x00, 0x03, 0x00, 0x02, 0x00, 0x00, 0x03, 0x00, 0x79, 0x1e, 0x2c, 0x5f,
++    0x00, 0x00, 0x00, 0x01, 0x68, 0xce, 0x32, 0xc8, 0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x0a,
++    0x3c, 0x9b, 0xbe, 0xfb, 0xef, 0xbe, 0xfb, 0xef, 0xbe, 0xfb, 0xef, 0xbe, 0xfb, 0xef, 0xbe, 0xfb,
++    0xef, 0xbe, 0xfb, 0xef, 0xbe, 0xfb, 0xef, 0xbe, 0xfb, 0xef, 0xbe, 0xfb, 0xef, 0xbe, 0xfb, 0xeb,
++    0xae, 0xba, 0xeb, 0xae, 0xba, 0xeb, 0xae, 0xba, 0xeb, 0xae, 0xba, 0xeb, 0xae, 0xba, 0xeb, 0xae,
++    0xba, 0xeb, 0xae, 0xba, 0xeb, 0xae, 0xba, 0xeb, 0xae, 0xba, 0xeb, 0xae, 0xba, 0xeb, 0xae, 0xba,
++    0xeb, 0xae, 0xba, 0xeb, 0xae, 0xba, 0xeb, 0xae, 0xba, 0xeb, 0xae, 0xba, 0xeb, 0xae, 0xba, 0xeb,
++    0xae, 0xba, 0xeb, 0xae, 0xba, 0xeb, 0xae, 0xba, 0xeb, 0xae, 0xba, 0xeb, 0xae, 0xba, 0xeb, 0xae,
++    0xba, 0xeb, 0xae, 0xba, 0xeb, 0xae, 0xba, 0xeb, 0xae, 0xba, 0xeb, 0xae, 0xba, 0xeb, 0xae, 0xba,
++    0xeb, 0xae, 0xba, 0xeb, 0xae, 0xba, 0xeb, 0xae, 0xba, 0xeb, 0xae, 0xba, 0xeb, 0xae, 0xba, 0xeb,
++    0xae, 0xba, 0xeb, 0xae, 0xba, 0xeb, 0xae, 0xba, 0xeb, 0xae, 0xba, 0xeb, 0xae, 0xba, 0xeb, 0xae,
++    0xba, 0xeb, 0xae, 0xba, 0xeb, 0xae, 0xba, 0xeb, 0xae, 0xba, 0xeb, 0xae, 0xba, 0xeb, 0xae, 0xba,
++    0xeb, 0xae, 0xba, 0xeb, 0xae, 0xba, 0xeb, 0xae, 0xba, 0xeb, 0xae, 0xba, 0xeb, 0xae, 0xba, 0xeb,
++    0xae, 0xba, 0xeb, 0xae, 0xba, 0xeb, 0xae, 0xba, 0xeb, 0xae, 0xba, 0xeb, 0xae, 0xba, 0xeb, 0xae,
++    0xba, 0xeb, 0xae, 0xba, 0xeb, 0xae, 0xba, 0xeb, 0xae, 0xba, 0xeb, 0xae, 0xba, 0xeb, 0xae, 0xba,
++    0xeb, 0xae, 0xba, 0xeb, 0xae, 0xba, 0xeb, 0xae, 0xba, 0xeb, 0xae, 0xba, 0xeb, 0xae, 0xba, 0xeb,
++    0xae, 0xba, 0xeb, 0xae, 0xba, 0xeb, 0xae, 0xba, 0xeb, 0xae, 0xba, 0xeb, 0xae, 0xba, 0xeb, 0xae,
++    0xba, 0xeb, 0xae, 0xba, 0xeb, 0xae, 0xba, 0xeb, 0xae, 0xba, 0xeb, 0xae, 0xba, 0xeb, 0xae, 0xba,
++    0xeb, 0xae, 0xba, 0xeb, 0xae, 0xba, 0xeb, 0xae, 0xba, 0xeb, 0xae, 0xba, 0xeb, 0xae, 0xba, 0xeb,
++    0xae, 0xba, 0xeb, 0xae, 0xba, 0xeb, 0xae, 0xba, 0xeb, 0xae, 0xba, 0xeb, 0xae, 0xba, 0xeb, 0xae,
++    0xba, 0xeb, 0xae, 0xba, 0xeb, 0xae, 0xba, 0xeb, 0xae, 0xba, 0xeb, 0xae, 0xba, 0xeb, 0xae, 0xba,
++    0xeb, 0xae, 0xba, 0xeb, 0xae, 0xba, 0xeb, 0xae, 0xba, 0xeb, 0xae, 0xba, 0xeb, 0xae, 0xba, 0xeb,
++    0xae, 0xba, 0xeb, 0xae, 0xba, 0xeb, 0xae, 0xba, 0xeb, 0xae, 0xba, 0xeb, 0xae, 0xba, 0xeb, 0xae,
++    0xba, 0xeb, 0xae, 0xba, 0xeb, 0xae, 0xba, 0xeb, 0xae, 0xba, 0xeb, 0xae, 0xba, 0xeb, 0xae, 0xba,
++    0xeb, 0xae, 0xba, 0xeb, 0xae, 0xba, 0xeb, 0xae, 0xba, 0xf0, 0x00, 0x00, 0x00, 0x01, 0x65, 0x00,
++    0xf0, 0x88, 0x84, 0x0a, 0x3c, 0x9b, 0xbe, 0xfb, 0xef, 0xbe, 0xfb, 0xef, 0xbe, 0xfb, 0xef, 0xbe,
++    0xfb, 0xef, 0xbe, 0xfb, 0xef, 0xbe, 0xfb, 0xef, 0xbe, 0xfb, 0xef, 0xbe, 0xfb, 0xef, 0xbe, 0xfb,
++    0xef, 0xbe, 0xfb, 0xeb, 0xae, 0xba, 0xeb, 0xae, 0xba, 0xeb, 0xae, 0xba, 0xeb, 0xae, 0xba, 0xeb,
++    0xae, 0xba, 0xeb, 0xae, 0xba, 0xeb, 0xae, 0xba, 0xeb, 0xae, 0xba, 0xeb, 0xae, 0xba, 0xeb, 0xae,
++    0xba, 0xeb, 0xae, 0xba, 0xeb, 0xae, 0xba, 0xeb, 0xae, 0xba, 0xeb, 0xae, 0xba, 0xeb, 0xae, 0xba,
++    0xeb, 0xae, 0xba, 0xeb, 0xae, 0xba, 0xeb, 0xae, 0xba, 0xeb, 0xae, 0xba, 0xeb, 0xae, 0xba, 0xeb,
++    0xae, 0xba, 0xeb, 0xae, 0xba, 0xeb, 0xae, 0xba, 0xeb, 0xae, 0xba, 0xeb, 0xae, 0xba, 0xeb, 0xae,
++    0xba, 0xeb, 0xae, 0xba, 0xeb, 0xae, 0xba, 0xeb, 0xae, 0xba, 0xeb, 0xae, 0xba, 0xeb, 0xae, 0xba,
++    0xeb, 0xae, 0xba, 0xeb, 0xae, 0xba, 0xeb, 0xae, 0xba, 0xeb, 0xae, 0xba, 0xeb, 0xae, 0xba, 0xeb,
++    0xae, 0xba, 0xeb, 0xae, 0xba, 0xeb, 0xae, 0xba, 0xeb, 0xae, 0xba, 0xeb, 0xae, 0xba, 0xeb, 0xae,
++    0xba, 0xeb, 0xae, 0xba, 0xeb, 0xae, 0xba, 0xeb, 0xae, 0xba, 0xeb, 0xae, 0xba, 0xeb, 0xae, 0xba,
++    0xeb, 0xae, 0xba, 0xeb, 0xae, 0xba, 0xeb, 0xae, 0xba, 0xeb, 0xae, 0xba, 0xeb, 0xae, 0xba, 0xeb,
++    0xae, 0xba, 0xeb, 0xae, 0xba, 0xeb, 0xae, 0xba, 0xeb, 0xae, 0xba, 0xeb, 0xae, 0xba, 0xeb, 0xae,
++    0xba, 0xeb, 0xae, 0xba, 0xeb, 0xae, 0xba, 0xeb, 0xae, 0xba, 0xeb, 0xae, 0xba, 0xeb, 0xae, 0xba,
++    0xeb, 0xae, 0xba, 0xeb, 0xae, 0xba, 0xeb, 0xae, 0xba, 0xeb, 0xae, 0xba, 0xeb, 0xae, 0xba, 0xeb,
++    0xae, 0xba, 0xeb, 0xae, 0xba, 0xeb, 0xae, 0xba, 0xeb, 0xae, 0xba, 0xeb, 0xae, 0xba, 0xeb, 0xae,
++    0xba, 0xeb, 0xae, 0xba, 0xeb, 0xae, 0xba, 0xeb, 0xae, 0xba, 0xeb, 0xae, 0xba, 0xeb, 0xae, 0xba,
++    0xeb, 0xae, 0xba, 0xeb, 0xae, 0xba, 0xeb, 0xae, 0xba, 0xeb, 0xae, 0xba, 0xeb, 0xae, 0xba, 0xeb,
++    0xae, 0xba, 0xeb, 0xae, 0xba, 0xeb, 0xae, 0xba, 0xeb, 0xae, 0xba, 0xeb, 0xae, 0xba, 0xeb, 0xae,
++    0xba, 0xeb, 0xae, 0xba, 0xeb, 0xae, 0xba, 0xeb, 0xae, 0xba, 0xeb, 0xae, 0xba, 0xeb, 0xae, 0xba,
++    0xeb, 0xae, 0xba, 0xeb, 0xae, 0xba, 0xeb, 0xae, 0xba, 0xeb, 0xae, 0xba, 0xeb, 0xae, 0xba, 0xf0,
++];
++#[rustfmt::skip]
++const H265_SAMPLE: &[u8] = &[
++    0x00, 0x00, 0x00, 0x01, 0x40, 0x01, 0x0c, 0x01, 0xff, 0xff, 0x01, 0x60, 0x00, 0x00, 0x03, 0x00,
++    0x90, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x3f, 0x92, 0x80, 0x90, 0x00, 0x00, 0x00, 0x01,
++    0x42, 0x01, 0x01, 0x01, 0x60, 0x00, 0x00, 0x03, 0x00, 0x90, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03,
++    0x00, 0x3f, 0xa0, 0x05, 0x02, 0x01, 0x69, 0x65, 0x92, 0xa4, 0x93, 0x2b, 0xff, 0xc0, 0x00, 0x40,
++    0x00, 0x5a, 0x83, 0x03, 0x03, 0x02, 0x00, 0x00, 0x03, 0x00, 0x02, 0x00, 0x00, 0x03, 0x00, 0x3c,
++    0x10, 0x00, 0x00, 0x00, 0x01, 0x44, 0x01, 0xc1, 0x72, 0xb4, 0x62, 0x40, 0x00, 0x00, 0x00, 0x01,
++    0x28, 0x01, 0xaf, 0x0b, 0x4c, 0x59, 0x35, 0x8c, 0x5c, 0xfa, 0x51, 0x5a, 0x59, 0x0c, 0x7a, 0xe2,
++    0x3e, 0x8a, 0xce, 0x08, 0xa1, 0x52, 0x7b, 0x00, 0x00, 0x03, 0x02, 0xe2, 0xaa, 0xd4, 0xdc, 0x14,
++    0x82, 0xe5, 0x42, 0x00, 0x00, 0x03, 0x00, 0x00, 0x53, 0xc0, 0x93, 0x15, 0xeb, 0x30, 0x00, 0x00,
++    0x03, 0x00, 0x00, 0x03, 0x00, 0x32, 0x60, 0x87, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x00,
++    0x03, 0x00, 0x55, 0xc0, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x0d, 0x38,
++    0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00,
++    0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x03, 0x62,
++];
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::{codec::Decoder, ImageTexture};
++    use base::message_proto::{video_frame, EncodedVideoFrame, EncodedVideoFrames};
++
++    /// Encoded pictures of the test pattern of GStreamer, one in each entry.
++    fn encode(format: CodecFormat, count: usize) -> Option<Vec<Vec<u8>>> {
++        gst::init().ok()?;
++        let (media, _) = media_type(format)?;
++        let encoder = match format {
++            CodecFormat::H264 => "x264enc tune=zerolatency bitrate=4000",
++            _ => "x265enc tune=zerolatency bitrate=4000",
++        };
++        gst::ElementFactory::find(encoder.split(' ').next()?)?;
++        let pipeline = gst::parse_launch(&format!(
++            "videotestsrc pattern=smpte num-buffers={count} \
++             ! video/x-raw,format=I420,width=642,height=362,framerate=30/1 \
++             ! {encoder} ! {media},stream-format=byte-stream,alignment=au \
++             ! appsink name=out sync=false"
++        ))
++        .ok()?
++        .downcast::<gst::Pipeline>()
++        .ok()?;
++        let out = pipeline.get_by_name("out")?.downcast::<gst_app::AppSink>().ok()?;
++        pipeline.set_state(gst::State::Playing).ok()?;
++        let mut all = vec![];
++        while let Ok(sample) = out.pull_sample() {
++            all.push(sample.get_buffer()?.map_readable().ok()?.to_vec());
++        }
++        pipeline.set_state(gst::State::Null).ok()?;
++        Some(all)
++    }
++
++    fn decode(format: CodecFormat, decoder: &str) {
++        if gst::init().is_err() || gst::ElementFactory::find(decoder).is_none() {
++            eprintln!("{decoder} is not here: skipped");
++            return;
++        }
++        std::env::set_var(DECODER_VARIABLE, decoder);
++        let sample = if format == CodecFormat::H264 { H264_SAMPLE } else { H265_SAMPLE };
++        assert!(works(format, sample));
++        let Some(pictures) = encode(format, 30) else {
++            eprintln!("there is no encoder: skipped");
++            return;
++        };
++        assert_eq!(pictures.len(), 30);
++        let mut decoder = Decoder::new(format, None);
++        assert!(decoder.valid());
++        let mut rgb = ImageRgb::new(ImageFormat::ABGR, 1);
++        let (mut shown, mut chroma) = (0, None);
++        for data in pictures {
++            let mut frames = EncodedVideoFrames::new();
++            frames.frames.push(EncodedVideoFrame { data: data.into(), ..Default::default() });
++            let union = match format {
++                CodecFormat::H264 => video_frame::Union::H264s(frames),
++                _ => video_frame::Union::H265s(frames),
++            };
++            if decoder
++                .handle_video_frame(&union, &mut rgb, &mut ImageTexture::default(), &mut true, &mut chroma)
++                .unwrap()
++            {
++                shown += 1;
++            }
++        }
++        assert!(shown >= 25, "only {shown} pictures came out");
++        assert_eq!((rgb.w, rgb.h, rgb.raw.len()), (642, 362, 642 * 362 * 4));
++        // The bars, from left to right: grey, yellow, cyan, green, magenta, red, blue.
++        let bar = |i: usize| {
++            let at = (100 * 642 + 642 * (2 * i + 1) / 14) * 4;
++            let high = |v: u8| v > 120;
++            (high(rgb.raw[at]), high(rgb.raw[at + 1]), high(rgb.raw[at + 2]))
++        };
++        let expected = [
++            (true, true, true),
++            (true, true, false),
++            (false, true, true),
++            (false, true, false),
++            (true, false, true),
++            (true, false, false),
++            (false, false, true),
++        ];
++        for (i, e) in expected.iter().enumerate() {
++            assert_eq!(bar(i), *e, "bar {i}");
++        }
++    }
++
++    // One test, as the variable belongs to the whole process.
++    #[test]
++    fn decodes_what_others_encode() {
++        decode(CodecFormat::H264, "avdec_h264");
++        decode(CodecFormat::H265, "avdec_h265");
++        std::env::set_var(DECODER_VARIABLE, "there-is-no-such-thing");
++        assert!(GstDecoder::new(CodecFormat::H264).is_none());
++        std::env::remove_var(DECODER_VARIABLE);
++    }
++}
+diff --git a/libs/scrap/src/common/mod.rs b/libs/scrap/src/common/mod.rs
+index 1670020..a014c11 100644
+--- a/libs/scrap/src/common/mod.rs
++++ b/libs/scrap/src/common/mod.rs
+@@ -40,6 +40,8 @@ cfg_if! {
+ 
+ pub mod codec;
+ pub mod convert;
++#[cfg(feature = "gstcodec")]
++pub mod gstcodec;
+ #[cfg(feature = "hwcodec")]
+ pub mod hwcodec;
+ #[cfg(feature = "mediacodec")]
+diff --git a/src/ui_interface.rs b/src/ui_interface.rs
+index 4f3a5ef..b620098 100644
+--- a/src/ui_interface.rs
++++ b/src/ui_interface.rs
+@@ -1209,6 +1209,10 @@ pub fn deploy_device(token: String, new_id: Option<String>) -> DeployResult {
+ 
+ #[inline]
+ pub fn has_hwcodec() -> bool {
++    #[cfg(feature = "gstcodec")]
++    if scrap::gstcodec::available() {
++        return true;
++    }
+     // Has real hardware codec using gpu
+     (cfg!(feature = "hwcodec") && cfg!(not(target_os = "ios"))) || cfg!(feature = "mediacodec")
+ }
+@@ -1724,6 +1728,8 @@ pub fn verify_bot(token: String) -> String {
+ }
+ 
+ pub fn check_hwcodec() {
++    #[cfg(feature = "gstcodec")]
++    scrap::gstcodec::check();
+     #[cfg(feature = "hwcodec")]
+     #[cfg(not(any(target_os = "android", target_os = "ios")))]
+     {

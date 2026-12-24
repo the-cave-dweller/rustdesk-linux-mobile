@@ -1,0 +1,20 @@
+# The service of RustDesk: it lets other devices reach this one also when the
+# program is closed. The same as upstream's.
+[Unit]
+Description=RustDesk
+Requires=network.target
+After=systemd-user-sessions.service
+
+[Service]
+Type=simple
+ExecStart=@PROGRAM@ --service
+ExecStop=/usr/bin/pkill -f "rustdesk --"
+PIDFile=/run/rustdesk.pid
+KillMode=mixed
+TimeoutStopSec=30
+User=root
+LimitNOFILE=100000
+Environment="PULSE_LATENCY_MSEC=60" "PIPEWIRE_LATENCY=1024/48000"
+
+[Install]
+WantedBy=multi-user.target
