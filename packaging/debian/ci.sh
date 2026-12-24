@@ -10,6 +10,7 @@ apt-get install -y --no-install-recommends git ca-certificates curl devscripts e
     libxml2-utils xz-utils
 useradd -m "$user"
 copy_tree
+as_user "sh packaging/debian/sync-version.sh"
 cd "$home"
 mk-build-deps --install --remove --tool 'apt-get -y --no-install-recommends' "$tree/debian/control"
 curl --proto '=https' -fsSL https://sh.rustup.rs -o /tmp/rustup-init.sh
@@ -25,6 +26,9 @@ step "Build Debian packages and run Meson tests"
 as_user "DEB_BUILD_OPTIONS='parallel=3' dpkg-buildpackage -us -uc -b"
 cp "$home"/rustdesk-mobile-gtk_*.deb "$home"/rustdesk-mobile-qt_*.deb "$out/"
 list_packages
+for file in "$out"/*.deb; do
+    test "$(dpkg-deb -f "$file" Version)" = "$(cat "$tree/VERSION")"
+done
 python3 "$tree/tools/check_deb.py" "$out"/*.deb
 for ui in gtk qt; do
     step "Install $ui"

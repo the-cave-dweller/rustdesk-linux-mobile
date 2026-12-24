@@ -12,10 +12,29 @@ permissions:
   contents: read
 
 concurrency:
-  group: mobile-packages-${{ github.ref }}
-  cancel-in-progress: true
+  # A second push must not cancel a release already being built.
+  group: mobile-packages-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  version:
+    name: Check release version
+    runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.plan.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: python3 packaging/test_release.py
+      - name: Select a new version or an explicit release tag
+        id: plan
+        if: github.event_name == 'push' && !github.event.deleted
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BEFORE: ${{ github.event.before }}
+        run: python3 packaging/release.py plan
+
   package:
     name: ${{ matrix.distro }} / ${{ matrix.arch }}
     strategy:
@@ -52,36 +71,23 @@ jobs:
           compression-level: 0
 
   release:
-    name: Publish tagged packages
-    if: startsWith(github.ref, 'refs/tags/mobile-v') && github.event_name == 'push'
-    needs: package
+    name: Publish packages
+    needs: [version, package]
+    if: github.event_name == 'push' && needs.version.outputs.tag != ''
     runs-on: ubuntu-24.04
+    concurrency: release-${{ needs.version.outputs.tag }}
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
+          pattern: rustdesk-mobile-*
           path: in
-      - name: Collect the packages and checksum each file
-        run: |
-          mkdir release
-          for dir in in/rustdesk-mobile-*; do
-            for file in "$dir"/*; do
-              name=${file##*/}
-              case $name in *.apk) name=${name%.apk}-${dir##*-}.apk ;; esac
-              if test -e "release/$name"; then
-                cmp "$file" "release/$name"
-              else
-                cp "$file" "release/$name"
-              fi
-            done
-          done
-          cd release
-          test "$(find . -type f \( -name '*.deb' -o -name '*.rpm' -o -name '*.apk' -o -name '*.pkg.tar.zst' \) | wc -l)" -eq 14
-          sha256sum ./* > SHA256SUMS
-      - name: Create GitHub release
+      - name: Verify packages, create checksums and publish
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          gh release create "$GITHUB_REF_NAME" --verify-tag --repo "$GITHUB_REPOSITORY" \
-            --title "RustDesk Mobile ${GITHUB_REF_NAME#mobile-v}" --notes "GTK and Qt packages for Linux phones." release/*
+          RELEASE_TAG: ${{ needs.version.outputs.tag }}
+        run: python3 packaging/release.py publish

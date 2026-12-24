@@ -2,7 +2,7 @@
 
 # RustDesk Mobile for Linux
 
-[Español](README.es.md) · [Packages](https://github.com/the-cave-dweller/rustdesk-linux-mobile/actions/workflows/build.yml) · [Test coverage](docs/STATUS.md)
+[Español](README.es.md) · [Packages](https://github.com/the-cave-dweller/rustdesk-linux-mobile/releases/latest) · [Test coverage](docs/STATUS.md)
 
 Control a computer from a Linux phone using a touch interface, a virtual mouse or an on-screen joystick. Choose **GTK 4 and libadwaita** for Phosh and GNOME, or **Qt 6 Quick** for Plasma Mobile and Plasma. Both clients use the same RustDesk sessions, address books and settings.
 
@@ -10,16 +10,23 @@ This community fork builds the [RustDesk 1.5.5 core](https://github.com/rustdesk
 
 ## Get a package
 
-Open [Linux mobile packages](https://github.com/the-cave-dweller/rustdesk-linux-mobile/actions/workflows/build.yml), select a successful run, then download the artifact for your system. Each archive contains GTK and Qt packages. Install **one** of them. They provide the same `rustdesk` executable and can replace an existing desktop installation.
+Download **one** package from the [latest release](https://github.com/the-cave-dweller/rustdesk-linux-mobile/releases/latest). GTK and Qt provide the same `rustdesk` executable and can replace an existing desktop installation.
 
-| System | ARM64 artifact | x86-64 artifact | Package |
+| System | ARM64 | x86-64 | Package |
 | --- | --- | --- | --- |
-| Debian 13 and compatible FuriOS versions | `rustdesk-mobile-debian-arm64` | `rustdesk-mobile-debian-amd64` | `.deb` |
-| Alpine 3.25 and compatible postmarketOS versions | `rustdesk-mobile-alpine-aarch64` | `rustdesk-mobile-alpine-x86_64` | `.apk` |
-| Fedora 45 | `rustdesk-mobile-fedora-aarch64` | `rustdesk-mobile-fedora-x86_64` | `.rpm` |
-| Arch Linux | — | `rustdesk-mobile-arch-x86_64` | `.pkg.tar.zst` |
+| Debian 13 and compatible FuriOS versions | `arm64` | `amd64` | `.deb` |
+| Alpine 3.25 and compatible postmarketOS versions | `aarch64` | `x86_64` | `.apk` |
+| Fedora 45 | `aarch64` | `x86_64` | `.rpm` |
+| Arch Linux | — | `x86_64` | `.pkg.tar.zst` |
 
-On Debian, extract the archive and run `sh install.sh` from that folder. To choose explicitly, run `sh install.sh gtk` or `sh install.sh qt`. For Fedora use `sudo dnf install ./rustdesk-mobile-gtk-*.rpm`. On Arch use `sudo pacman -U ./rustdesk-mobile-gtk-*.pkg.tar.zst`. Replace `gtk` with `qt` for the Qt package. See the [Alpine notes](packaging/alpine/README.md) for APK signing and release compatibility.
+For a FuriPhone running Phosh, choose the GTK `arm64.deb`. On Debian or FuriOS, download `install.sh` next to the package. Download `SHA256SUMS` and run `sha256sum --check --ignore-missing SHA256SUMS` in that directory. Check that each downloaded file passed before installing.
+
+- Debian and FuriOS — `sh install.sh gtk` or `sh install.sh qt`
+- Fedora — `sudo dnf install ./rustdesk-mobile-gtk-*.rpm`
+- Arch — `sudo pacman -U ./rustdesk-mobile-gtk-*.pkg.tar.zst`
+- Alpine and postmarketOS — see [APK signing and installation](packaging/alpine/README.md).
+
+For Qt on Fedora or Arch, replace `gtk` with `qt`. [Development builds](https://github.com/the-cave-dweller/rustdesk-linux-mobile/actions/workflows/build.yml) contain both variants in one archive.
 
 ## Connect
 
