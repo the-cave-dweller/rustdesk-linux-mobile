@@ -1,3 +1,20 @@
+rustdesk-mobile (0.2.3) unstable; urgency=medium
+
+  * Import native Gralloc video buffers on compatible GTK/GLES phones.
+  * Probe VP9 decoding and keep a software fallback for unsupported streams.
+  * Adapt local texture size to zoom, scale I420 before RGB conversion and
+    reduce FPS for idle displays, screen-off, low charge or a hot battery.
+
+ -- the-cave-dweller <the-cave-dweller@users.noreply.github.com>  Sat, 26 Dec 2026 10:57:50 +0000
+
+rustdesk-mobile (0.2.2) unstable; urgency=medium
+
+  * Allow delayed H.264 and H.265 output, with bounded recovery on stalls.
+  * Hand off immutable video frames to GTK and Qt without a full-frame copy.
+  * Coalesce GTK textures and limit hidden, non-recording sessions to 5 FPS.
+
+ -- the-cave-dweller <the-cave-dweller@users.noreply.github.com>  Sat, 26 Dec 2026 10:35:56 +0000
+
 rustdesk-mobile (0.2.1) unstable; urgency=medium
 
   * Offer an explicit relay-first retry when the connection to the ID

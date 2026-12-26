@@ -44,9 +44,23 @@ typedef struct {
 char *rd_session_start(const char *session, const char *peer,
                        void (*on_event)(void *owner, const rd_session_event *event), void *owner);
 
-/* The last frame of a display, RGBA. Valid until session_next_rgba is called,
- * which is what lets the core hand over the next one. Null without a frame. */
-const uint8_t *session_get_rgba(const char *session, size_t display);
+/* Atomically take and acknowledge the displayed buffer. A non-null token
+ * owns the immutable pixels and must be released once, on any thread.
+ * This interface and its library ship as a single package. */
+typedef struct {
+  const uint8_t *pixels;
+  size_t len, width, height;
+  void *token;
+  size_t divisor; /* 1, 2 or 4. Width and height above are source dimensions. */
+  const void *gst_buffer; /* Optional borrowed GstBuffer instead of pixels. */
+} rd_frame;
+
+bool rd_video_target(const char *session, size_t width, uintptr_t egl_display);
+
+rd_frame rd_frame_take(const char *session, size_t display);
+void rd_frame_release(void *token);
+/* Temporary visibility hint, never written to preferences. */
+bool rd_view_hidden(const char *session, bool hidden);
 
 #ifdef __cplusplus
 }

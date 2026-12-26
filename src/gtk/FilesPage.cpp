@@ -12,7 +12,7 @@ class FilesPage : public Page, public core::SessionView {
  public:
   FilesPage(Window &w, std::shared_ptr<core::Session> session);
   ~FilesPage() override;
-  void frame(const uint8_t *, int, int) override {}
+  void frame(GBytes *, int, int) override {}
   void canvasChanged() override {}
   void pointerChanged() override {}
   void changed() override {}

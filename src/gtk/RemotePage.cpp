@@ -1,8 +1,10 @@
 // The remote screen, with the tools of the Android app around it.
 #include <cmath>
 
+#include "DroidVideo.h"
 #include "Keyboard.h"
 #include "Keys.h"
+#include "rustdesk_core.h"
 
 // The widget that draws the picture and the pointer. It takes the fingers as
 // they come; what they mean is decided in core::Gestures.
@@ -10,7 +12,14 @@ struct RdScreen {
   GtkWidget parent;
   core::Session *session;
   GdkTexture *picture, *pointer;
+  GBytes *pending;
+  DroidVideo *video;
+  std::shared_ptr<const void> *buffer;
+  int target_width, source_width, source_height;
+  bool video_checked, refresh_pending;
+  int pending_width, pending_height;
   std::function<void(int width, int height)> *resized;
+  bool hidden;
   bool busy;  // no picture yet
 };
 struct RdScreenClass {
@@ -67,13 +76,103 @@ static void drawFigures(GtkSnapshot *s, const std::vector<core::Figure> &figures
   }
 }
 
+static void rd_screen_target(GtkWidget *w) {
+  auto *me = reinterpret_cast<RdScreen *>(w);
+  if (!me->session || me->session->over() || !gtk_widget_get_mapped(w)) return;
+  if (!me->video_checked) {
+    me->video_checked = true;
+    me->video = DroidVideo::create(w);
+  }
+  const double width = me->session->canvas.picture().w;
+  const int target = int(std::clamp(std::ceil((width > 1 ? width : gtk_widget_get_width(w)) *
+                                          densityOf(w)), 1.0, 65536.0));
+  if (me->target_width == target) return;
+  const auto egl = me->video ? me->video->display() : 0;
+  if (!rd_video_target(me->session->uuid().c_str(), target, egl)) return;
+  me->target_width = target;
+  // A stationary desktop may have no more frames pending after a zoom.
+  if (me->picture && !me->refresh_pending && me->source_width > 0 &&
+      gdk_texture_get_width(me->picture) < me->source_width /
+          videoDivisor(me->source_width, me->source_height, target)) {
+    me->refresh_pending = true;
+    me->session->refreshPicture();
+  }
+}
+
+static void rd_screen_visibility(GtkWidget *w) {
+  auto *me = reinterpret_cast<RdScreen *>(w);
+  if (!me->session || me->session->over()) return;
+  auto *native = gtk_widget_get_native(w);
+  auto *surface = native ? gtk_native_get_surface(native) : nullptr;
+  bool hidden = !gtk_widget_get_mapped(w);
+  if (GDK_IS_TOPLEVEL(surface)) {
+    auto state = gdk_toplevel_get_state(GDK_TOPLEVEL(surface));
+    hidden |= (state & (GDK_TOPLEVEL_STATE_MINIMIZED | GDK_TOPLEVEL_STATE_SUSPENDED)) != 0;
+  }
+  if (hidden != me->hidden && rd_view_hidden(me->session->uuid().c_str(), hidden)) {
+    me->hidden = hidden;
+    if (!hidden) gtk_widget_queue_draw(w);
+  }
+}
+
+static void rd_screen_state(GObject *, GParamSpec *, gpointer data) {
+  rd_screen_visibility(GTK_WIDGET(data));
+}
+
+static void rd_screen_map(GtkWidget *w) {
+  GTK_WIDGET_CLASS(rd_screen_parent_class)->map(w);
+  auto *surface = gtk_native_get_surface(gtk_widget_get_native(w));
+  if (GDK_IS_TOPLEVEL(surface))
+    g_signal_connect_object(surface, "notify::state", G_CALLBACK(rd_screen_state), w, G_CONNECT_DEFAULT);
+  rd_screen_visibility(w);
+  rd_screen_target(w);
+}
+
+static void rd_screen_unmap(GtkWidget *w) {
+  auto *native = gtk_widget_get_native(w);
+  auto *surface = native ? gtk_native_get_surface(native) : nullptr;
+  if (surface) g_signal_handlers_disconnect_by_func(surface, (gpointer)rd_screen_state, w);
+  GTK_WIDGET_CLASS(rd_screen_parent_class)->unmap(w);
+  rd_screen_visibility(w);
+}
+
 static void rd_screen_snapshot(GtkWidget *w, GtkSnapshot *s) {
   auto *me = reinterpret_cast<RdScreen *>(w);
   const float width = gtk_widget_get_width(w), height = gtk_widget_get_height(w);
   const graphene_rect_t all = GRAPHENE_RECT_INIT(0, 0, width, height);
   const GdkRGBA black{0, 0, 0, 1};
   gtk_snapshot_append_color(s, &black, &all);
-  if (!me->session || !me->picture) return;
+  // Coalesce updates before a paint. Hidden windows keep only the newest
+  // pixels and do not allocate a texture for every decoded picture.
+  if (!me->session) return;
+  rd_screen_target(w);
+  if (me->buffer) {
+    const int div = videoDivisor(me->pending_width, me->pending_height, me->target_width);
+    auto *texture = me->video ? me->video->draw(me->buffer->get(), me->pending_width / div,
+                                               me->pending_height / div) : nullptr;
+    delete me->buffer;
+    me->buffer = nullptr;
+    if (texture) {
+      g_clear_object(&me->picture);
+      me->picture = texture;
+      me->source_width = me->pending_width;
+      me->source_height = me->pending_height;
+      me->refresh_pending = false;
+    } else if (me->video) {
+      g_warning("Native video import failed, requesting a memory frame");
+      delete me->video;
+      me->video = nullptr;
+      rd_video_target(me->session->uuid().c_str(), me->target_width, 0);
+      me->session->refreshPicture();
+    }
+  } else if (me->pending) {
+    me->refresh_pending = false;
+    g_clear_object(&me->picture);
+    me->picture = gdk_memory_texture_new(me->pending_width, me->pending_height,
+        GDK_MEMORY_R8G8B8X8, me->pending, size_t(me->pending_width) * 4);
+    g_clear_pointer(&me->pending, g_bytes_unref);
+  }
+  if (!me->picture) return;
   gtk_snapshot_push_clip(s, &all);
   const core::Rect at = me->session->canvas.picture();
   const graphene_rect_t place = GRAPHENE_RECT_INIT(float(at.x), float(at.y), float(at.w), float(at.h));
@@ -110,13 +209,18 @@ static void rd_screen_size_allocate(GtkWidget *w, int width, int height, int) {
 static void rd_screen_dispose(GObject *o) {
   auto *me = reinterpret_cast<RdScreen *>(o);
   g_clear_object(&me->picture);
+  g_clear_pointer(&me->pending, g_bytes_unref);
   g_clear_object(&me->pointer);
+  delete me->buffer, me->buffer = nullptr;
+  delete me->video, me->video = nullptr;
   delete me->resized, me->resized = nullptr;
   me->session = nullptr;
   G_OBJECT_CLASS(rd_screen_parent_class)->dispose(o);
 }
 static void rd_screen_class_init(RdScreenClass *c) {
   G_OBJECT_CLASS(c)->dispose = rd_screen_dispose;
+  GTK_WIDGET_CLASS(c)->map = rd_screen_map;
+  GTK_WIDGET_CLASS(c)->unmap = rd_screen_unmap;
   GTK_WIDGET_CLASS(c)->snapshot = rd_screen_snapshot;
   GTK_WIDGET_CLASS(c)->size_allocate = rd_screen_size_allocate;
   gtk_widget_class_set_accessible_role(GTK_WIDGET_CLASS(c), GTK_ACCESSIBLE_ROLE_IMG);
@@ -132,7 +236,8 @@ class RemotePage : public Page, public core::SessionView {
   RemotePage(Window &w, std::shared_ptr<Session> session);
   ~RemotePage() override;
 
-  void frame(const uint8_t *rgba, int width, int height) override;
+  void frame(GBytes *rgba, int width, int height) override;
+  bool nativeFrame(std::shared_ptr<const void> buffer, int width, int height) override;
   void canvasChanged() override { gtk_widget_queue_draw(screen_); }
   void pointerChanged() override;
   void changed() override;
@@ -170,15 +275,6 @@ class RemotePage : public Page, public core::SessionView {
   int chat_listener_ = 0;
   double scroll_ = 0, scroll_x_ = 0;
   guint buttons_ = 0;
-  // The memory of old pictures, used again: a new one of 8 MB for each picture
-  // costs more than copying it.
-  struct Pool {
-    std::vector<std::pair<size_t, void *>> free;
-    ~Pool() {
-      for (auto &b : free) g_free(b.second);
-    }
-  };
-  std::shared_ptr<Pool> pool_ = std::make_shared<Pool>();
   std::shared_ptr<bool> alive_ = std::make_shared<bool>(true);
 };
 
@@ -263,7 +359,10 @@ RemotePage::RemotePage(Window &w, std::shared_ptr<Session> session) : window_(w)
 
   session_->setView(this);
   changed();
-  core::post([s = session_] { s->start(); });
+  core::post([s = session_, this, alive = alive_] {
+    s->start();
+    if (*alive) rd_screen_target(screen_);
+  });
 }
 
 RemotePage::~RemotePage() {
@@ -286,44 +385,34 @@ void RemotePage::closed() {
 
 // The picture -----------------------------------------------------------------
 
-void RemotePage::frame(const uint8_t *rgba, int width, int height) {
-  const size_t size = size_t(width) * height * 4;
-  void *memory = nullptr;
-  for (auto it = pool_->free.begin(); it != pool_->free.end();) {
-    if (it->first == size && !memory) {
-      memory = it->second;
-    } else if (it->first == size) {
-      ++it;
-      continue;
-    } else {
-      g_free(it->second);  // of another resolution
-    }
-    it = pool_->free.erase(it);
+bool RemotePage::nativeFrame(std::shared_ptr<const void> buffer, int width, int height) {
+  auto *screen = drawn();
+  if (!screen->video) return false;
+  g_clear_pointer(&screen->pending, g_bytes_unref);
+  if (!screen->buffer) screen->buffer = new std::shared_ptr<const void>;
+  *screen->buffer = std::move(buffer);
+  screen->pending_width = width;
+  screen->pending_height = height;
+  rd_screen_visibility(screen_);
+  if (!screen->hidden) gtk_widget_queue_draw(screen_);
+  return true;
+}
+
+void RemotePage::frame(GBytes *rgba, int width, int height) {
+  auto *screen = drawn();
+  delete screen->buffer, screen->buffer = nullptr;
+  const auto &peer = session_->peer();
+  if (size_t(peer.current) < peer.displays.size()) {
+    screen->source_width = peer.displays[peer.current].width;
+    screen->source_height = peer.displays[peer.current].height;
   }
-  if (!memory) memory = g_malloc(size);
-  memcpy(memory, rgba, size);
-  struct Lent {
-    std::shared_ptr<Pool> pool;
-    size_t size;
-    void *memory;
-  };
-  // The texture may be let go on the thread that draws.
-  GBytes *bytes = g_bytes_new_with_free_func(memory, size, [](gpointer p) {
-    auto *l = static_cast<Lent *>(p);
-    core::post([pool = std::move(l->pool), size = l->size, memory = l->memory] {
-      if (pool->free.size() < 3) {
-        pool->free.push_back({size, memory});
-      } else {
-        g_free(memory);
-      }
-    });
-    delete l;
-  }, new Lent{pool_, size, memory});
-  GdkTexture *t = gdk_memory_texture_new(width, height, GDK_MEMORY_R8G8B8X8, bytes, size_t(width) * 4);
-  g_bytes_unref(bytes);
-  g_clear_object(&drawn()->picture);
-  drawn()->picture = t;
-  gtk_widget_queue_draw(screen_);
+  g_clear_pointer(&screen->pending, g_bytes_unref);
+  screen->pending = g_bytes_ref(rgba);
+  screen->pending_width = width;
+  screen->pending_height = height;
+  // The first map may precede registration of the session in the core.
+  rd_screen_visibility(screen_);
+  if (!screen->hidden) gtk_widget_queue_draw(screen_);
 }
 
 void RemotePage::pointerChanged() {

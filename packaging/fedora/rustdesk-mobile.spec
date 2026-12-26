@@ -70,6 +70,7 @@ BuildRequires:  pkgconfig(dbus-1)
 %if "%{ui}" == "gtk"
 Summary:        Remote desktop for Linux phones (GTK 4 and libadwaita)
 BuildRequires:  pkgconfig(gtk4) >= 4.14
+BuildRequires:  pkgconfig(epoxy)
 BuildRequires:  pkgconfig(libadwaita-1) >= 1.5
 BuildRequires:  /usr/bin/glib-compile-resources
 BuildRequires:  /usr/bin/xmllint

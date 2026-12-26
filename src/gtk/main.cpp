@@ -6,6 +6,7 @@
 #include <unistd.h>
 
 #include "Ui.h"
+#include "DroidVideo.h"
 #include "rustdesk_core.h"
 
 namespace {
@@ -40,6 +41,7 @@ int commandLine(GApplication *, GApplicationCommandLine *line, Program *p) {
 
 int main(int argc, char **argv) {
   std::setlocale(LC_ALL, "");
+  if (droidVideoEnabled()) g_setenv("GSK_RENDERER", "gl", FALSE);
   // RustDesk runs itself for its service, its server and its commands.
   if (!rustdesk_core_main()) return 0;
   // The core reads and writes numbers with a point.

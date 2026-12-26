@@ -194,10 +194,12 @@ void RemoteScreen::itemChange(ItemChange change, const ItemChangeData &data) {
 
 // Drawing -------------------------------------------------------------------------
 
-void RemoteScreen::setPicture(const uint8_t *rgba, int width, int height) {
-  // The memory is used again unless the drawing still has it.
-  if (picture_.size() != QSize(width, height) || !picture_.isDetached()) picture_ = QImage(width, height, QImage::Format_RGBX8888);
-  std::memcpy(picture_.bits(), rgba, size_t(width) * size_t(height) * 4);
+void RemoteScreen::setPicture(GBytes *rgba, int width, int height) {
+  // QImage's const-data constructor retains the native lease until the last
+  // reader is gone, even if the scene graph still has a copy of the image.
+  const auto *data = static_cast<const uchar *>(g_bytes_get_data(rgba, nullptr));
+  picture_ = QImage(data, width, height, qsizetype(width) * 4, QImage::Format_RGBX8888,
+                    [](void *p) { g_bytes_unref(static_cast<GBytes *>(p)); }, g_bytes_ref(rgba));
   new_picture_ = true;
   update();
 }

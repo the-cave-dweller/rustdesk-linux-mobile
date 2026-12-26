@@ -121,7 +121,7 @@ class TerminalPage : public Page, public core::SessionView {
  public:
   TerminalPage(Window &w, std::shared_ptr<core::Session> session);
   ~TerminalPage() override;
-  void frame(const uint8_t *, int, int) override {}
+  void frame(GBytes *, int, int) override {}
   void canvasChanged() override {}
   void pointerChanged() override {}
   void changed() override { refresh(); }

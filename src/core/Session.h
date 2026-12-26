@@ -1,6 +1,7 @@
 // A connection to another device: what comes from it, what is sent to it, and
 // the dialogs and menus around it.
 #pragma once
+#include <glib.h>
 #include <map>
 #include <memory>
 #include <string>
@@ -65,8 +66,9 @@ struct Quality {
 class SessionView {
  public:
   virtual ~SessionView() = default;
-  /// A picture arrived. The pixels are only there during the call.
-  virtual void frame(const uint8_t *rgba, int width, int height) = 0;
+  /// A picture arrived. Retain a reference for as long as the renderer reads the pixels.
+  virtual void frame(GBytes *rgba, int width, int height) = 0;
+  virtual bool nativeFrame(std::shared_ptr<const void>, int, int) { return false; }
   /// The place of the picture or the pointer changed.
   virtual void canvasChanged() = 0;
   /// The shape of the pointer changed.
@@ -97,6 +99,7 @@ class Session : public std::enable_shared_from_this<Session>, private Gestures::
   const Peer &peer() const { return peer_; }
   /// The name shown for the other side.
   std::string title() const;
+  void refreshPicture() { askLater({}, "session_refresh", peer_.current); }
   bool waitingForPicture() const { return waiting_; }
 
   // What may be done.

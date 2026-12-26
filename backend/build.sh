@@ -35,6 +35,14 @@ if [ ! -d "$source/libs/frb" ]; then
     for patch in "$root"/backend/patches/*.patch; do
         git -C "$source" apply --whitespace=nowarn "$patch"
     done
+else
+    # Existing mobile checkout. Reject local conflicts before mixing frame ABIs.
+    if [ ! -f "$source/src/mobile_frame.rs" ]; then
+        git -C "$source" apply --whitespace=nowarn "$root/backend/patches/0005-mobile-video-and-frame-ownership.patch"
+    fi
+    if ! grep -q 'fn rd_video_target(' "$source/src/flutter.rs"; then
+        git -C "$source" apply --whitespace=nowarn "$root/backend/patches/0006-adaptive-video.patch"
+    fi
 fi
 # The place that the code generator of Flutter fills upstream.
 mkdir -p "$source/libs/frb"

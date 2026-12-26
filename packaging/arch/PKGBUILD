@@ -21,7 +21,7 @@ optdepends=('xdg-desktop-portal: screen capture and file dialogs'
             'gst-plugins-good: camera capture with V4L2'
             'gst-plugins-bad: H.264 and H.265 video parsers')
 makedepends=(meson ninja pkgconf nlohmann-json libxml2
-             gtk4 libadwaita qt6-base qt6-declarative qt6-svg qt6-wayland)
+             gtk4 libepoxy libadwaita qt6-base qt6-declarative qt6-svg qt6-wayland)
 options=('!lto' '!debug')
 
 # Build from this checkout or an unpacked source release. The Rust core is
@@ -51,7 +51,7 @@ _package() {
 
 package_rustdesk-mobile-gtk() {
   pkgdesc='Remote desktop for Linux phones using the RustDesk core and GTK 4'
-  depends+=(gtk4 libadwaita pango librsvg)
+  depends+=(gtk4 libepoxy libadwaita pango librsvg)
   _package gtk
 }
 

@@ -191,22 +191,35 @@ std::string Session::security() const {
 // Events ---------------------------------------------------------------------
 
 void Session::onFrame(size_t display) {
-  const uint8_t *rgba = session_get_rgba(uuid_.c_str(), display);
-  if (rgba && int(display) == peer_.current && display < peer_.displays.size()) {
-    const Display &d = peer_.displays[display];
-    const json size = ask("session_get_rgba_size", display);
-    // While a display changes its resolution, the old size may meet a new frame.
-    if (size.is_number() && size.get<size_t>() == size_t(d.width) * d.height * 4) {
-      if (view_) view_->frame(rgba, d.width, d.height);
-      if (waiting_) {
-        waiting_ = false;
-        ui().closeDialog(uuid_);
-        recording_ = ask("session_get_is_recording") == true;
-        notify();
-      }
+  rd_frame f = rd_frame_take(uuid_.c_str(), display);
+  if (!f.token) return;
+  std::unique_ptr<void, decltype(&rd_frame_release)> owner(f.token, rd_frame_release);
+  if (over_ || display >= peer_.displays.size() || int(display) != peer_.current) return;
+  const Display &d = peer_.displays[display];
+  // Reject stale pictures even when rotation leaves the byte count unchanged.
+  if (d.width <= 0 || d.height <= 0 || f.width != size_t(d.width) ||
+      f.height != size_t(d.height) || f.width > SIZE_MAX / 4 / f.height) return;
+  if (f.gst_buffer) {
+    if (f.pixels || f.len || f.divisor != 1 || !view_) return;
+    std::shared_ptr<void> token(owner.release(), rd_frame_release);
+    if (!view_->nativeFrame({token, f.gst_buffer}, d.width, d.height)) return;
+  } else {
+    if (!f.pixels || (f.divisor != 1 && f.divisor != 2 && f.divisor != 4) ||
+        f.width % f.divisor || f.height % f.divisor) return;
+    size_t w = f.width / f.divisor, h = f.height / f.divisor;
+    if (f.len != w * h * 4) return;
+    if (view_) {
+      GBytes *bytes = g_bytes_new_with_free_func(f.pixels, f.len, rd_frame_release, owner.release());
+      view_->frame(bytes, int(w), int(h));
+      g_bytes_unref(bytes);
     }
   }
-  ask("session_next_rgba", display);
+  if (waiting_) {
+    waiting_ = false;
+    ui().closeDialog(uuid_);
+    recording_ = ask("session_get_is_recording") == true;
+    notify();
+  }
 }
 
 void Session::onEvent(const json &e) {

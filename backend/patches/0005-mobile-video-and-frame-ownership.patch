@@ -1,0 +1,903 @@
+diff --git a/libs/scrap/src/common/codec.rs b/libs/scrap/src/common/codec.rs
+index c843f85..cffd0cc 100644
+--- a/libs/scrap/src/common/codec.rs
++++ b/libs/scrap/src/common/codec.rs
+@@ -650,6 +650,37 @@ impl Decoder {
+         self.valid
+     }
+ 
++    pub fn uses_async_video(&self) -> bool {
++        #[cfg(feature = "gstcodec")]
++        if self.gst.is_some() {
++            return true;
++        }
++        false
++    }
++
++    pub fn video_pending(&self) -> bool {
++        #[cfg(feature = "gstcodec")]
++        if let Some(gst) = self.gst.as_ref() {
++            return gst.needs_poll();
++        }
++        false
++    }
++
++    pub fn poll_video(&mut self, _rgb: &mut ImageRgb) -> ResultType<bool> {
++        #[cfg(feature = "gstcodec")]
++        if let Some(gst) = self.gst.as_mut() {
++            return gst.receive(_rgb, std::time::Duration::ZERO);
++        }
++        Ok(false)
++    }
++
++    pub fn stop_async_video(&mut self) {
++        #[cfg(feature = "gstcodec")]
++        if self.gst.take().is_some() {
++            self.valid = false;
++        }
++    }
++
+     // rgb [in/out] fmt and stride must be set in ImageRgb
+     pub fn handle_video_frame(
+         &mut self,
+diff --git a/libs/scrap/src/common/gstcodec.rs b/libs/scrap/src/common/gstcodec.rs
+index 5bbcaba..7f86cd8 100644
+--- a/libs/scrap/src/common/gstcodec.rs
++++ b/libs/scrap/src/common/gstcodec.rs
+@@ -22,11 +22,57 @@ pub static H265_DECODER_SUPPORT: AtomicBool = AtomicBool::new(false);
+ 
+ /// Names a decoder of GStreamer to use, of the hardware or not: for tests.
+ const DECODER_VARIABLE: &str = "RUSTDESK_GST_DECODER";
+-/// How long a picture is waited for. The decoder may keep some before it gives
+-/// the first one; after a few late ones, only what is ready is taken.
+-const WAIT: Duration = Duration::from_millis(100);
+-const SHORT_WAIT: Duration = Duration::from_millis(5);
+-const PATIENCE: u32 = 5;
++// A successful push without a sample is normal while MediaCodec primes.
++// Keep feeding it instead of blocking the video thread for each access unit.
++const INLINE_WAIT: Duration = Duration::from_millis(16);
++const STARTUP_LIMIT: Duration = Duration::from_secs(2);
++const STALL_LIMIT: Duration = Duration::from_secs(1);
++const DRAIN_TAIL: Duration = Duration::from_millis(160);
++
++#[derive(Default)]
++struct Progress {
++    pending: Option<Instant>,
++    inputs: u32,
++    last_output: Option<Instant>,
++}
++
++impl Progress {
++    fn pushed(&mut self, now: Instant) {
++        self.pending.get_or_insert(now);
++        self.inputs = self.inputs.saturating_add(1);
++    }
++
++    fn output(&mut self, now: Instant) {
++        self.last_output = Some(now);
++        self.pending = None;
++        self.inputs = 0;
++    }
++
++    fn poll(&self, now: Instant) -> bool {
++        self.pending.is_some()
++            || self.last_output.is_some_and(|t| now.duration_since(t) < DRAIN_TAIL)
++    }
++
++    fn expired(&mut self, now: Instant) -> bool {
++        let Some(start) = self.pending else { return false };
++        let waited = now.duration_since(start);
++        if self.last_output.is_none() {
++            return waited >= STARTUP_LIMIT;
++        }
++        if waited < STALL_LIMIT {
++            return false;
++        }
++        // The peer may stop sending on an unchanged desktop while a decoder
++        // holds a reference picture. Stop polling until the next input.
++        if self.inputs < 3 {
++            self.pending = None;
++            self.inputs = 0;
++            return false;
++        }
++        true
++    }
++}
++
+ /// GST_ELEMENT_FACTORY_TYPE_DECODER, which the bindings leave out.
+ const FACTORY_TYPE_DECODER: u64 = 1;
+ 
+@@ -93,7 +139,8 @@ pub struct GstDecoder {
+     bus: gst::Bus,
+     started: Instant,
+     frames: u64,
+-    late: u32,
++    progress: Progress,
++    last_pts: u64,
+ }
+ 
+ impl GstDecoder {
+@@ -106,7 +153,7 @@ impl GstDecoder {
+         for name in decoders(media) {
+             match Self::open(format, &name) {
+                 Ok(decoder) => {
+-                    log::info!("{:?} is decoded by {}", format, name);
++                    log::info!("Opened {:?} decoder {}, awaiting first picture", format, name);
+                     return Some(decoder);
+                 }
+                 Err(e) => log::warn!("{} cannot decode {:?}: {}", name, format, e),
+@@ -121,7 +168,7 @@ impl GstDecoder {
+             "appsrc name=in is-live=true do-timestamp=false format=time \
+                caps={media},stream-format=byte-stream,alignment=au \
+              ! {parser} ! {decoder} ! video/x-raw,format=(string){{I420,NV12}} \
+-             ! appsink name=out sync=false max-buffers=4 drop=true"
++             ! appsink name=out sync=false max-buffers=1 drop=true enable-last-sample=false"
+         ))?;
+         let pipeline = element
+             .downcast::<gst::Pipeline>()
+@@ -145,7 +192,8 @@ impl GstDecoder {
+             bus,
+             started: Instant::now(),
+             frames: 0,
+-            late: 0,
++            progress: Progress::default(),
++            last_pts: 0,
+         };
+         decoder.pipeline.set_state(gst::State::Playing)?;
+         Ok(decoder)
+@@ -161,15 +209,20 @@ impl GstDecoder {
+     }
+ 
+     fn push(&mut self, data: &[u8]) -> ResultType<()> {
++        if self.input.get_current_level_bytes().saturating_add(data.len() as u64) > 32 * 1024 * 1024 {
++            bail!("GStreamer compressed input queue stalled");
++        }
+         let mut buffer = gst::Buffer::from_slice(data.to_vec());
+         if let Some(buffer) = buffer.get_mut() {
+             // Always growing, as decoders tell the pictures apart by it.
+-            let time = (self.started.elapsed().as_micros() as u64).max(self.frames + 1);
++            let time = (self.started.elapsed().as_micros() as u64).max(self.last_pts + 1);
++            self.last_pts = time;
+             buffer.set_pts(gst::ClockTime::from_useconds(time));
+             buffer.set_dts(gst::ClockTime::from_useconds(time));
+         }
+         self.frames += 1;
+         self.input.push_buffer(buffer)?;
++        self.progress.pushed(Instant::now());
+         Ok(())
+     }
+ 
+@@ -181,33 +234,37 @@ impl GstDecoder {
+     // rgb [in/out] fmt and stride must be set in ImageRgb
+     pub fn decode(&mut self, data: &[u8], rgb: &mut ImageRgb) -> ResultType<bool> {
+         self.check_bus()?;
+-        // What came after the last call is older than what this one gives.
+-        let mut last = None;
+-        while let Some(sample) = self.pull(Duration::ZERO) {
+-            last = Some(sample);
+-        }
+         self.push(data)?;
+-        let wait = if self.late < PATIENCE { WAIT } else { SHORT_WAIT };
+-        match self.pull(wait) {
+-            Some(sample) => {
+-                self.late = 0;
+-                last = Some(sample);
+-                while let Some(sample) = self.pull(Duration::ZERO) {
+-                    last = Some(sample);
+-                }
++        self.receive(rgb, INLINE_WAIT)
++    }
++
++    pub fn needs_poll(&self) -> bool {
++        self.progress.poll(Instant::now())
++    }
++
++    pub fn receive(&mut self, rgb: &mut ImageRgb, wait: Duration) -> ResultType<bool> {
++        if let Some(mut sample) = self.pull(wait) {
++            // Only convert the newest decoded picture. Never skip compressed
++            // input frames: a future frame may depend on them.
++            if let Some(newer) = self.pull(Duration::ZERO) {
++                sample = newer;
+             }
+-            None => {
+-                self.late = self.late.saturating_add(1);
+-                self.check_bus()?;
++            convert(&sample, rgb)?;
++            if self.progress.last_output.is_none() {
++                log::info!("GStreamer first picture {}x{} after {} ms, {} inputs",
++                    rgb.w, rgb.h, self.started.elapsed().as_millis(), self.frames);
+             }
++            self.progress.output(Instant::now());
++            return Ok(true);
+         }
+-        match last {
+-            Some(sample) => {
+-                convert(&sample, rgb)?;
+-                Ok(true)
+-            }
+-            None => Ok(false),
++        self.check_bus()?;
++        if self.output.is_eos() {
++            bail!("GStreamer decoder reached EOS");
++        }
++        if self.progress.expired(Instant::now()) {
++            bail!("GStreamer stalled after {} inputs without output", self.progress.inputs);
+         }
++        Ok(false)
+     }
+ }
+ 
+@@ -383,7 +440,7 @@ mod tests {
+     use base::message_proto::{video_frame, EncodedVideoFrame, EncodedVideoFrames};
+ 
+     /// Encoded pictures of the test pattern of GStreamer, one in each entry.
+-    fn encode(format: CodecFormat, count: usize) -> Option<Vec<Vec<u8>>> {
++    fn encode(format: CodecFormat, count: usize, width: usize, height: usize) -> Option<Vec<Vec<u8>>> {
+         gst::init().ok()?;
+         let (media, _) = media_type(format)?;
+         let encoder = match format {
+@@ -393,7 +450,7 @@ mod tests {
+         gst::ElementFactory::find(encoder.split(' ').next()?)?;
+         let pipeline = gst::parse_launch(&format!(
+             "videotestsrc pattern=smpte num-buffers={count} \
+-             ! video/x-raw,format=I420,width=642,height=362,framerate=30/1 \
++             ! video/x-raw,format=I420,width={width},height={height},framerate=30/1 \
+              ! {encoder} ! {media},stream-format=byte-stream,alignment=au \
+              ! appsink name=out sync=false"
+         ))
+@@ -418,7 +475,7 @@ mod tests {
+         std::env::set_var(DECODER_VARIABLE, decoder);
+         let sample = if format == CodecFormat::H264 { H264_SAMPLE } else { H265_SAMPLE };
+         assert!(works(format, sample));
+-        let Some(pictures) = encode(format, 30) else {
++        let Some(pictures) = encode(format, 30, 642, 362) else {
+             eprintln!("there is no encoder: skipped");
+             return;
+         };
+@@ -441,7 +498,7 @@ mod tests {
+                 shown += 1;
+             }
+         }
+-        assert!(shown >= 25, "only {shown} pictures came out");
++        assert!(shown >= 25, "only {} pictures came out", shown);
+         assert_eq!((rgb.w, rgb.h, rgb.raw.len()), (642, 362, 642 * 362 * 4));
+         // The bars, from left to right: grey, yellow, cyan, green, magenta, red, blue.
+         let bar = |i: usize| {
+@@ -464,6 +521,86 @@ mod tests {
+     }
+ 
+     // One test, as the variable belongs to the whole process.
++    #[test]
++    fn uhd_first_frame_without_new_input() {
++        if gst::init().is_err() || gst::ElementFactory::find("avdec_h264").is_none()
++            || gst::ElementFactory::find("x264enc").is_none() {
++            eprintln!("H264 test codecs unavailable: skipped");
++            return;
++        }
++        let stream = encode(CodecFormat::H264, 1, 3840, 2160).unwrap();
++        assert_eq!(stream.len(), 1);
++        let mut d = GstDecoder::open(CodecFormat::H264,
++            "avdec_h264 max-threads=1 ! identity sleep-time=125000").unwrap();
++        let mut rgb = ImageRgb::new(ImageFormat::ABGR, 1);
++        assert!(!d.decode(&stream[0], &mut rgb).unwrap());
++        while !d.receive(&mut rgb, INLINE_WAIT).unwrap() {
++            assert!(d.needs_poll());
++        }
++        assert_eq!((rgb.w, rgb.h, rgb.raw.len()), (3840, 2160, 33_177_600));
++        assert_eq!(d.frames, 1);
++        eprintln!("4K picture, {} bytes after {:?}", rgb.raw.len(), d.started.elapsed());
++    }
++
++    #[test]
++    fn delayed_keyframe_and_stalled_sink() {
++        if gst::init().is_err() || gst::ElementFactory::find("avdec_h264").is_none() {
++            eprintln!("avdec_h264 unavailable: skipped");
++            return;
++        }
++        let mut rgb = ImageRgb::new(ImageFormat::ABGR, 1);
++        for stall in [false, true] {
++            let delay = if stall { "drop-probability=1.0" } else { "sleep-time=125000" };
++            let mut d = GstDecoder::open(CodecFormat::H264,
++                &format!("avdec_h264 max-threads=1 ! identity {}", delay)).unwrap();
++            let start = Instant::now();
++            assert!(!d.decode(H264_SAMPLE, &mut rgb).unwrap());
++            assert!(d.needs_poll());
++            loop {
++                // No second access unit: the desktop is static.
++                std::thread::sleep(Duration::from_millis(16));
++                assert!(start.elapsed() < STARTUP_LIMIT + Duration::from_secs(1));
++                match d.receive(&mut rgb, Duration::ZERO) {
++                    Ok(false) => continue,
++                    Ok(true) => {
++                        assert!(!stall);
++                        assert!(start.elapsed() >= Duration::from_millis(125));
++                        assert_eq!((rgb.w, rgb.h), (640, 360));
++                        assert!((100..156).contains(&rgb.raw[rgb.raw.len() / 2]));
++                        eprintln!("delayed H264 output at {:?}", start.elapsed());
++                    }
++                    Err(e) => {
++                        assert!(stall && e.to_string().contains("stalled"), "{}", e);
++                        assert!(start.elapsed() >= STARTUP_LIMIT);
++                        eprintln!("stalled sink detected at {:?}", start.elapsed());
++                    }
++                }
++                break;
++            }
++        }
++    }
++
++    #[test]
++    fn bounded_pending_and_idle() {
++        let t = Instant::now();
++        let mut p = Progress::default();
++        assert!(!p.poll(t));
++        for i in 0..16 {
++            let now = t + Duration::from_millis(i * 100);
++            p.pushed(now);
++            assert!(!p.expired(now));
++        }
++        assert!(p.expired(t + STARTUP_LIMIT));
++        let first = t + STARTUP_LIMIT;
++        p.output(first);
++        assert!(!p.poll(first + DRAIN_TAIL));
++        p.pushed(first);
++        assert!(!p.expired(first + STALL_LIMIT));
++        assert!(!p.poll(first + STALL_LIMIT));
++        for _ in 0..3 { p.pushed(first + STALL_LIMIT); }
++        assert!(p.expired(first + 2 * STALL_LIMIT));
++    }
++
+     #[test]
+     fn decodes_what_others_encode() {
+         decode(CodecFormat::H264, "avdec_h264");
+diff --git a/src/client.rs b/src/client.rs
+index f66099d..f19debf 100644
+--- a/src/client.rs
++++ b/src/client.rs
+@@ -2705,23 +2705,7 @@ impl VideoHandler {
+                     pixelbuffer,
+                     chroma,
+                 );
+-                if res.as_ref().is_ok_and(|x| *x) {
+-                    self.fail_counter = 0;
+-                } else {
+-                    if self.fail_counter < usize::MAX {
+-                        if self.first_frame && self.fail_counter < MAX_DECODE_FAIL_COUNTER {
+-                            log::error!("decode first frame failed");
+-                            self.fail_counter = MAX_DECODE_FAIL_COUNTER;
+-                        } else {
+-                            self.fail_counter += 1;
+-                        }
+-                        log::error!(
+-                            "Failed to handle video frame, fail counter: {}",
+-                            self.fail_counter
+-                        );
+-                    }
+-                }
+-                self.first_frame = false;
++                self.note_decode_result(&res);
+                 if self.record {
+                     self.recorder.lock().unwrap().as_mut().map(|r| {
+                         let (w, h) = if *pixelbuffer {
+@@ -2738,6 +2722,33 @@ impl VideoHandler {
+         }
+     }
+ 
++    fn note_decode_result(&mut self, res: &ResultType<bool>) {
++        if self.decoder.uses_async_video() {
++            match res {
++                // No frame yet is a pending read, including on the first input.
++                Ok(false) => return,
++                Err(_) => {
++                    // Pipeline errors and bounded stalls must still negotiate a fallback.
++                    self.decoder.stop_async_video();
++                    self.fail_counter = MAX_DECODE_FAIL_COUNTER;
++                    return;
++                }
++                Ok(true) => {}
++            }
++        }
++        if matches!(res, Ok(true)) {
++            self.fail_counter = 0;
++        } else {
++            self.fail_counter = if self.first_frame {
++                MAX_DECODE_FAIL_COUNTER
++            } else {
++                self.fail_counter.saturating_add(1)
++            };
++            log::error!("Failed to handle video frame, fail counter: {}", self.fail_counter);
++        }
++        self.first_frame = false;
++    }
++
+     /// Reset the decoder, change format if it is Some
+     pub fn reset(&mut self, format: Option<CodecFormat>) {
+         log::info!(
+@@ -3976,8 +3987,35 @@ impl LoginConfigHandler {
+     }
+ }
+ 
++#[cfg(all(test, feature = "gstcodec"))]
++#[test]
++fn mobile_pending_gstreamer_is_not_failure() {
++    std::env::set_var("RUSTDESK_GST_DECODER", "avdec_h264");
++    let mut handler = VideoHandler::new(CodecFormat::H264, 0);
++    std::env::remove_var("RUSTDESK_GST_DECODER");
++    if !handler.decoder.uses_async_video() {
++        eprintln!("test GStreamer decoder unavailable: skipped");
++        return;
++    }
++    for _ in 0..14 {
++        handler.note_decode_result(&Ok(false));
++        assert!(handler.first_frame && handler.fail_counter == 0);
++    }
++    handler.note_decode_result(&Ok(true));
++    assert!(!handler.first_frame && handler.fail_counter == 0);
++    handler.note_decode_result(&Ok(false));
++    assert_eq!(handler.fail_counter, 0);
++    handler.note_decode_result(&Err(anyhow!("failed pipeline")));
++    assert!(!handler.decoder.valid());
++    assert_eq!(handler.fail_counter, MAX_DECODE_FAIL_COUNTER);
++    handler.reset(Some(CodecFormat::VP9));
++    handler.note_decode_result(&Ok(false));
++    assert_eq!(handler.fail_counter, MAX_DECODE_FAIL_COUNTER);
++}
++
+ /// Media data.
+ pub enum MediaData {
++    VideoPoll,
+     VideoQueue,
+     VideoFrame(Box<VideoFrame>),
+     AudioFrame(Box<AudioFrame>),
+@@ -4014,25 +4052,37 @@ pub fn start_video_thread<F, T>(
+         #[cfg(windows)]
+         sync_cpu_usage();
+         get_hwcodec_config();
+-        let mut video_handler = None;
++        let mut video_handler: Option<VideoHandler> = None;
+         let mut count = 0;
+         let mut duration = std::time::Duration::ZERO;
+         let mut skip_beginning = 0;
+         loop {
+-            if let Ok(data) = video_receiver.recv() {
++            // Wake for a late first or final picture even on a static desktop.
++            // Once drained, return to blocking recv without an idle timer.
++            let next = if video_handler.as_ref().is_some_and(|h| h.decoder.video_pending()) {
++                match video_receiver.recv_timeout(Duration::from_millis(16)) {
++                    Ok(data) => Ok(data),
++                    Err(RecvTimeoutError::Timeout) => Ok(MediaData::VideoPoll),
++                    Err(RecvTimeoutError::Disconnected) => break,
++                }
++            } else {
++                video_receiver.recv()
++            };
++            if let Ok(data) = next {
+                 match data {
+-                    MediaData::VideoFrame(_) | MediaData::VideoQueue => {
++                    MediaData::VideoFrame(_) | MediaData::VideoQueue | MediaData::VideoPoll => {
+                         let vf = match data {
++                            MediaData::VideoPoll => None,
+                             MediaData::VideoFrame(vf) => {
+                                 *discard_queue.write().unwrap() = false;
+-                                *vf
++                                Some(*vf)
+                             }
+                             MediaData::VideoQueue => {
+                                 if let Some(vf) = video_queue.read().unwrap().pop() {
+                                     if discard_queue.read().unwrap().clone() {
+                                         continue;
+                                     }
+-                                    vf
++                                    Some(vf)
+                                 } else {
+                                     continue;
+                                 }
+@@ -4042,10 +4092,11 @@ pub fn start_video_thread<F, T>(
+                                 continue;
+                             }
+                         };
+-                        let display = vf.display as usize;
+                         let start = std::time::Instant::now();
+-                        let format = CodecFormat::from(&vf);
++                        let display = vf.as_ref().map_or(display, |frame| frame.display as usize);
++                        let format = vf.as_ref().map(CodecFormat::from);
+                         if video_handler.is_none() {
++                            let Some(format) = format else { continue };
+                             let mut handler = VideoHandler::new(format, display);
+                             let record_state = session.lc.read().unwrap().record_state;
+                             let record_permission = session.lc.read().unwrap().record_permission;
+@@ -4058,8 +4109,16 @@ pub fn start_video_thread<F, T>(
+                         if let Some(handler) = video_handler.as_mut() {
+                             let mut pixelbuffer = true;
+                             let mut tmp_chroma = None;
+-                            let format_changed = handler.decoder.format() != format;
+-                            match handler.handle_frame(vf, &mut pixelbuffer, &mut tmp_chroma) {
++                            let format_changed = format.is_some_and(|f| handler.decoder.format() != f);
++                            let result = if let Some(vf) = vf {
++                                handler.handle_frame(vf, &mut pixelbuffer, &mut tmp_chroma)
++                            } else {
++                                tmp_chroma = Some(Chroma::I420);
++                                let result = handler.decoder.poll_video(&mut handler.rgb);
++                                handler.note_decode_result(&result);
++                                result
++                            };
++                            match result {
+                                 Ok(true) => {
+                                     video_callback(
+                                         display,
+diff --git a/src/client/io_loop.rs b/src/client/io_loop.rs
+index 5fb8699..77f9013 100644
+--- a/src/client/io_loop.rs
++++ b/src/client/io_loop.rs
+@@ -99,6 +99,7 @@ pub struct Remote<T: InvokeUiSession> {
+     peer_info: ParsedPeerInfo,
+     video_threads: HashMap<usize, VideoThread>,
+     last_auto_fps: Option<usize>,
++    background_video: bool,
+     chroma: Arc<RwLock<Option<Chroma>>>,
+     last_record_state: bool,
+     sent_close_reason: bool,
+@@ -153,6 +154,7 @@ impl<T: InvokeUiSession> Remote<T> {
+             peer_info: Default::default(),
+             video_threads: Default::default(),
+             last_auto_fps: None,
++            background_video: false,
+             chroma: Default::default(),
+             last_record_state: false,
+             sent_close_reason: false,
+@@ -1580,6 +1582,14 @@ impl<T: InvokeUiSession> Remote<T> {
+         if custom_fps < 5 || custom_fps > 120 {
+             custom_fps = 30;
+         }
++        // This is a transient limit on the existing adaptive controller.
++        // Never overwrite the peer preference or throttle a recording.
++        let background = self.handler.ui_handler.all_views_hidden()
++            && !self.handler.lc.read().unwrap().record_state;
++        let changed = self.background_video != background;
++        if background {
++            custom_fps = custom_fps.min(5);
++        }
+         let inactive_threshold = 15;
+         let max_queue_len = self
+             .video_threads
+@@ -1594,9 +1604,13 @@ impl<T: InvokeUiSession> Remote<T> {
+             .map(|v| *v.1.decode_fps.read().unwrap())
+             .min()
+             .flatten();
+-        let Some(min_decode_fps) = min_decode_fps else {
+-            return;
++        let min_decode_fps = match min_decode_fps {
++            Some(fps) => fps,
++            // A static screen may have no recent samples when remapped.
++            None if changed && !self.video_threads.is_empty() => custom_fps * 2,
++            None => return,
+         };
++        self.background_video = background;
+         let mut limited_fps = if direct {
+             min_decode_fps * 9 / 10 // 30 got 27
+         } else {
+@@ -1634,7 +1648,7 @@ impl<T: InvokeUiSession> Remote<T> {
+         let trendings: Vec<_> = displays.iter().map(|k| fps_trending(*k)).collect();
+         let should_decrease = trendings.iter().any(|v| *v == Some(false));
+         let should_increase = !should_decrease && trendings.iter().any(|v| *v == Some(true));
+-        if last_auto_fps.is_none() || should_decrease || should_increase {
++        if changed || last_auto_fps.is_none() || should_decrease || should_increase {
+             // limited_fps to ensure decoding is faster than encoding
+             let mut auto_fps = limited_fps;
+             if should_decrease && limited_fps < max_queue_len {
+@@ -3248,6 +3262,37 @@ mod tests {
+         );
+     }
+ 
++    #[tokio::test]
++    async fn mobile_background_fps_is_temporary_and_respects_recording() {
++        let (mut remote, mut peer, mut far) = remote_and_peer().await;
++        let (video_sender, _receiver) = std::sync::mpsc::channel();
++        remote.video_threads.insert(0, VideoThread {
++            video_queue: Arc::new(RwLock::new(ArrayQueue::new(client::VIDEO_QUEUE_SIZE))),
++            video_sender,
++            decode_fps: Arc::new(RwLock::new(Some(40))),
++            frame_count: Default::default(),
++            discard_queue: Default::default(),
++            fps_control: Default::default(),
++        });
++        *remote.handler.lc.read().unwrap().custom_fps.lock().unwrap() = Some(24);
++        for (hidden, other_hidden, recording, expected) in [
++            (false, true, false, 24),
++            (true, true, false, 5),
++            (true, true, true, 24),
++            (true, true, false, 5),
++            (true, false, false, 24),
++        ] {
++            remote.handler.ui_handler.test_view_visibility(1, hidden);
++            remote.handler.ui_handler.test_view_visibility(2, other_hidden);
++            remote.handler.lc.write().unwrap().record_state = recording;
++            remote.fps_control(true, HashMap::from([(0, 20)]), &mut peer).await;
++            let bytes = timeout(1000, far.next()).await.unwrap().unwrap().unwrap();
++            let msg = Message::parse_from_bytes(&bytes).unwrap();
++            assert_eq!(msg.misc().option().custom_fps, expected);
++            assert_eq!(*remote.handler.lc.read().unwrap().custom_fps.lock().unwrap(), Some(24));
++        }
++    }
++
+     #[tokio::test]
+     async fn manual_fps_update_allows_the_same_automatic_limit_again() {
+         let (mut remote, mut peer, mut far) = remote_and_peer().await;
+diff --git a/src/flutter.rs b/src/flutter.rs
+index 2f4efad..64390a0 100644
+--- a/src/flutter.rs
++++ b/src/flutter.rs
+@@ -236,6 +236,7 @@ pub unsafe extern "C" fn get_rustdesk_app_name(buffer: *mut u16, length: i32) ->
+ 
+ #[derive(Default)]
+ struct SessionHandler {
++    hidden: bool,
+     event_stream: Option<StreamSink<EventToUI>>,
+     // displays of current session.
+     // We need this variable to check if the display is in use before pushing rgba to flutter.
+@@ -272,13 +273,9 @@ impl Default for FlutterHandler {
+     }
+ }
+ 
+-#[derive(Default, Clone)]
+-struct RgbaData {
+-    // SAFETY: [rgba] is guarded by [rgba_valid], and it's safe to reach [rgba] with `rgba_valid == true`.
+-    // We must check the `rgba_valid` before reading [rgba].
+-    data: Vec<u8>,
+-    valid: bool,
+-}
++#[path = "mobile_frame.rs"]
++mod mobile_frame;
++use mobile_frame::{MobileFrame, RgbaData};
+ 
+ pub type FlutterRgbaRendererPluginOnRgba = unsafe extern "C" fn(
+     texture_rgba: *mut c_void,
+@@ -567,6 +564,12 @@ impl SessionHandler {
+ }
+ 
+ impl FlutterHandler {
++    #[cfg(test)]
++    pub(crate) fn test_view_visibility(&self, id: u128, hidden: bool) {
++        self.session_handlers.write().unwrap()
++            .entry(SessionID::from_u128(id)).or_default().hidden = hidden;
++    }
++
+     /// Push an event to all the event queues.
+     /// An event is stored as json in the event queues.
+     ///
+@@ -671,6 +674,11 @@ impl FlutterHandler {
+ }
+ 
+ impl InvokeUiSession for FlutterHandler {
++    fn all_views_hidden(&self) -> bool {
++        let views = self.session_handlers.read().unwrap();
++        !views.is_empty() && views.values().all(|v| v.hidden)
++    }
++
+     // On the event stream, so that it keeps its order with the cursor_id events around it.
+     fn set_cursor_data(&self, cd: CursorData) {
+         let colors = cd.colors.to_vec();
+@@ -1211,19 +1219,8 @@ impl FlutterHandler {
+         // If the current rgba is not fetched by flutter, i.e., is valid.
+         // We give up sending a new event to flutter.
+         let mut rgba_write_lock = self.display_rgbas.write().unwrap();
+-        if let Some(rgba_data) = rgba_write_lock.get_mut(&display) {
+-            if rgba_data.valid {
+-                return;
+-            } else {
+-                rgba_data.valid = true;
+-            }
+-            // Return the rgba buffer to the video handler for reusing allocated rgba buffer.
+-            std::mem::swap::<Vec<u8>>(&mut rgba.raw, &mut rgba_data.data);
+-        } else {
+-            let mut rgba_data = RgbaData::default();
+-            std::mem::swap::<Vec<u8>>(&mut rgba.raw, &mut rgba_data.data);
+-            rgba_data.valid = true;
+-            rgba_write_lock.insert(display, rgba_data);
++        if !rgba_write_lock.entry(display).or_default().submit(&mut rgba.raw, rgba.w, rgba.h) {
++            return;
+         }
+         drop(rgba_write_lock);
+ 
+@@ -1735,6 +1732,37 @@ pub fn session_get_rgba_size(session_id: SessionID, display: usize) -> usize {
+     0
+ }
+ 
++#[no_mangle]
++pub extern "C" fn rd_view_hidden(session: *const char, hidden: bool) -> bool {
++    if let Ok(id) = char_to_session_id(session) {
++        if let Some(s) = sessions::get_session_by_session_id(&id) {
++            if let Ok(mut views) = s.ui_handler.session_handlers.write() {
++                if let Some(view) = views.get_mut(&id) {
++                    view.hidden = hidden;
++                    return true;
++                }
++            }
++        }
++    }
++    false
++}
++
++// Acquire and acknowledge under a single lock: no borrowed pointer survives
++// a session close, and a late release never clears a newer frame.
++#[no_mangle]
++pub extern "C" fn rd_frame_take(session: *const char, display: usize) -> MobileFrame {
++    if let Ok(id) = char_to_session_id(session) {
++        if let Some(s) = sessions::get_session_by_session_id(&id) {
++            if let Ok(mut map) = s.ui_handler.display_rgbas.write() {
++                if let Some(slot) = map.get_mut(&display) {
++                    return slot.take();
++                }
++            }
++        }
++    }
++    MobileFrame::default()
++}
++
+ #[no_mangle]
+ pub extern "C" fn session_get_rgba(session_uuid_str: *const char, display: usize) -> *const u8 {
+     if let Ok(session_id) = char_to_session_id(session_uuid_str) {
+diff --git a/src/mobile_frame.rs b/src/mobile_frame.rs
+new file mode 100644
+index 0000000..7bf3b3d
+--- /dev/null
++++ b/src/mobile_frame.rs
+@@ -0,0 +1,146 @@
++//! Transfer ownership of immutable RGBA storage to the native UI. A display
++//! can disappear while a renderer on another thread still owns its texture.
++use std::{
++    ffi::c_void,
++    sync::{Arc, Mutex, Weak},
++};
++
++#[derive(Default)]
++struct Recycle {
++    size: usize,
++    free: Vec<Vec<u8>>,
++}
++
++#[derive(Clone, Default)]
++pub(super) struct RgbaData {
++    pub(super) data: Vec<u8>,
++    pub(super) valid: bool,
++    width: usize,
++    height: usize,
++    pool: Arc<Mutex<Recycle>>,
++}
++
++struct Lease {
++    pixels: Vec<u8>,
++    pool: Weak<Mutex<Recycle>>,
++}
++
++impl Drop for Lease {
++    fn drop(&mut self) {
++        if let Some(pool) = self.pool.upgrade() {
++            if let Ok(mut recycle) = pool.lock() {
++                if recycle.size == self.pixels.len() && recycle.free.len() < 2 {
++                    recycle.free.push(std::mem::take(&mut self.pixels));
++                }
++            }
++        }
++    }
++}
++
++#[repr(C)]
++#[derive(Default)]
++pub struct MobileFrame {
++    pixels: *const u8,
++    len: usize,
++    width: usize,
++    height: usize,
++    token: *mut c_void,
++}
++
++impl RgbaData {
++    // Caller holds the display map's write lock. Keep the one-event-per-display
++    // rule and hand a free allocation back to the decoder whenever possible.
++    pub(super) fn submit(&mut self, raw: &mut Vec<u8>, w: usize, h: usize) -> bool {
++        if self.valid {
++            return false;
++        }
++        if let Ok(mut recycle) = self.pool.lock() {
++            if recycle.size != raw.len() {
++                recycle.free.clear();
++                recycle.size = raw.len();
++            }
++            if self.data.is_empty() {
++                self.data = recycle.free.pop().unwrap_or_default();
++            }
++        }
++        self.width = w;
++        self.height = h;
++        std::mem::swap(raw, &mut self.data);
++        self.valid = true;
++        true
++    }
++
++    pub(super) fn take(&mut self) -> MobileFrame {
++        if !self.valid {
++            return MobileFrame::default();
++        }
++        self.valid = false;
++        let pixels = std::mem::take(&mut self.data);
++        let lease = Box::new(Lease { pixels, pool: Arc::downgrade(&self.pool) });
++        MobileFrame {
++            pixels: lease.pixels.as_ptr(),
++            len: lease.pixels.len(),
++            width: self.width,
++            height: self.height,
++            token: Box::into_raw(lease).cast(),
++        }
++    }
++}
++
++/// # Safety
++/// Pass a non-null frame token exactly once, after the last read of its pixels.
++#[no_mangle]
++pub unsafe extern "C" fn rd_frame_release(token: *mut c_void) {
++    if !token.is_null() {
++        drop(unsafe { Box::from_raw(token.cast::<Lease>()) });
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn retained_frame_is_immutable_and_outlives_session() {
++        let mut slot = RgbaData::default();
++        let mut raw = vec![17; 32];
++        let original = raw.as_ptr();
++        assert!(slot.submit(&mut raw, 4, 2));
++        let mut other = vec![19; 32];
++        assert!(!slot.submit(&mut other, 4, 2));
++        let first = slot.take();
++        assert_eq!(first.pixels, original);
++        assert!(slot.take().token.is_null());
++        assert!(slot.submit(&mut other, 4, 2));
++        let second = slot.take();
++        assert_ne!(first.pixels, second.pixels);
++        drop(slot);
++        unsafe {
++            assert_eq!(*first.pixels, 17);
++            assert_eq!(*second.pixels, 19);
++            rd_frame_release(second.token);
++            rd_frame_release(first.token);
++        }
++    }
++
++    #[test]
++    fn reuse_is_bounded_and_size_specific() {
++        let mut slot = RgbaData::default();
++        let mut leases = Vec::new();
++        for i in 0..5 {
++            assert!(slot.submit(&mut vec![i; 64], 4, 4));
++            leases.push(slot.take());
++        }
++        for x in leases {
++            unsafe { rd_frame_release(x.token) };
++        }
++        assert_eq!(slot.pool.lock().unwrap().free.len(), 2);
++        let mut raw = vec![0; 64];
++        assert!(slot.submit(&mut raw, 4, 4));
++        assert_eq!(raw.len(), 64);
++        let old = slot.take();
++        assert!(slot.submit(&mut vec![22; 128], 8, 4));
++        unsafe { rd_frame_release(old.token) };
++        assert!(slot.pool.lock().unwrap().free.is_empty());
++    }
++}
+diff --git a/src/ui_session_interface.rs b/src/ui_session_interface.rs
+index d9146f2..201b518 100644
+--- a/src/ui_session_interface.rs
++++ b/src/ui_session_interface.rs
+@@ -1743,6 +1743,7 @@ pub trait InvokeUiSession: Send + Sync + Clone + 'static + Sized + Default {
+     fn update_block_input_state(&self, on: bool);
+     fn job_progress(&self, id: i32, file_num: i32, speed: f64, finished_size: f64);
+     fn adapt_size(&self);
++    fn all_views_hidden(&self) -> bool { false }
+     fn on_rgba(&self, display: usize, rgba: &mut scrap::ImageRgb);
+     fn msgbox(&self, msgtype: &str, title: &str, text: &str, link: &str, retry: bool);
+     #[cfg(any(target_os = "android", target_os = "ios"))]

@@ -23,7 +23,7 @@ class RemoteScreen : public QQuickItem {
   void setCovered(double covered);
   bool typing() const { return typing_.shown; }
   void setTyping(bool on);
-  void setPicture(const uint8_t *rgba, int width, int height);
+  void setPicture(GBytes *rgba, int width, int height);
   void pointerChanged();
 
  Q_SIGNALS:

@@ -25,6 +25,7 @@ makedepends="
 	gst-plugins-base-dev
 	gstreamer-dev
 	gtk4.0-dev
+	libepoxy-dev
 	libadwaita-dev
 	libqrencode-dev
 	libvpx-dev

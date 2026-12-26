@@ -94,7 +94,7 @@ class SessionBridge : public QObject, public core::SessionView {
   /// The page is gone.
   Q_INVOKABLE void release();
 
-  void frame(const uint8_t *rgba, int width, int height) override;
+  void frame(GBytes *rgba, int width, int height) override;
   void canvasChanged() override;
   void pointerChanged() override;
   void changed() override { Q_EMIT changedState(); }

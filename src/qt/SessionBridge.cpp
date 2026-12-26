@@ -201,7 +201,7 @@ void SessionBridge::terminalKey(const QString &key, bool writes) {
   }
 }
 
-void SessionBridge::frame(const uint8_t *rgba, int width, int height) {
+void SessionBridge::frame(GBytes *rgba, int width, int height) {
   if (screen_) screen_->setPicture(rgba, width, height);
 }
 void SessionBridge::canvasChanged() {
